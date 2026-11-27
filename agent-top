@@ -6,10 +6,12 @@ import time
 import json
 import re
 import glob
+import shlex
 import signal
 import select
 import termios
 import tty
+import unicodedata
 import urllib.request
 import urllib.error
 import sqlite3
@@ -42,14 +44,16 @@ VIEW = {'topic': True, 'model': True, 'clock': True, 'activity': True, 'tokens':
 KEYS = {b't': 'topic', b'm': 'model', b'c': 'clock', b'a': 'activity', b'i': 'tokens', b's': 'limits', b'?': 'help'}
 
 
-def state_for_claude(status, transcript_mtime=None, now=None):
+def state_for_claude(status, transcript_mtime=None, now=None, waiting=None):
 	if status in ('busy', 'shell', 'working', 'running'):
 		return 'work'
 	if status == 'idle':
 		return 'idle'
 	if transcript_mtime is not None and (time.time() if now is None else now) - transcript_mtime < 5:
 		return 'work'
-	return 'wait'
+	if waiting or status:
+		return 'wait'
+	return 'idle'
 
 
 def cpu_ticks(pid, table=None):
@@ -112,8 +116,14 @@ def cpu_percent(pid, table, now=None):
 	return max(0.0, (ticks - old[0]) / HZ / (now - old[1]) * 100)
 
 
+def char_width(ch):
+	if unicodedata.combining(ch) or unicodedata.category(ch) in ('Mn', 'Me', 'Cf'):
+		return 0
+	return 2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+
+
 def visible_len(s):
-	return len(re.sub(r'\033\[[0-9;]*m', '', s))
+	return sum(char_width(ch) for ch in re.sub(r'\033\[[0-9;]*m', '', s))
 
 
 def truncate(s, width):
@@ -122,16 +132,20 @@ def truncate(s, width):
 	out = ''
 	vis = 0
 	i = 0
-	while i < len(s) and vis < max(0, width - 1):
+	limit = max(0, width - 1)
+	while i < len(s):
 		if s[i] == '\033':
 			m = re.match(r'\033\[[0-9;]*m', s[i:])
 			if m:
 				out += m.group()
 				i += len(m.group())
 				continue
+		cw = char_width(s[i])
+		if vis + cw > limit:
+			break
 		out += s[i]
 		i += 1
-		vis += 1
+		vis += cw
 	out += '…'
 	if '\033[' in s:
 		out += RESET
@@ -259,8 +273,10 @@ def token_sum(path):
 					st['ultra'] = True
 				if kind != 'assistant':
 					continue
-				st['effort'] = d.get('effort') or st['effort']
 				m = d.get('message') or {}
+				if m.get('model') == '<synthetic>':
+					continue
+				st['effort'] = d.get('effort') or st['effort']
 				mid = m.get('id')
 				u = m.get('usage') or {}
 				vals = {
@@ -513,13 +529,17 @@ def claude_subagents(project_dir, session_id):
 			mt = os.path.getmtime(transcript)
 		except OSError:
 			continue
-		if time.time() - mt >= 600:
+		age = time.time() - mt
+		if age >= 600:
 			continue
 		try:
 			meta = json.loads(transcript.with_name(transcript.stem + '.meta.json').read_text())
 		except Exception:
 			meta = {}
 		if meta.get('finished'):
+			continue
+		# foreground subagents often omit `finished`; don't let them linger idle for 10 minutes
+		if 'finished' not in meta and age >= 90:
 			continue
 		tok = token_sum(transcript)
 		running.append(
@@ -528,7 +548,7 @@ def claude_subagents(project_dir, session_id):
 				'description': meta.get('description') or '',
 				'since': tok.get('start') or mt,
 				'tok': tok,
-				'state': 'work' if time.time() - mt < 20 else 'idle',
+				'state': 'work' if age < 20 else 'idle',
 			}
 		)
 	return running
@@ -584,7 +604,7 @@ def live_claude(table):
 					'ultra': tok.get('ultra'),
 					'since': pi['since'],
 					'status': status,
-					'state': state_for_claude(status, mt),
+					'state': state_for_claude(status, mt, waiting=d.get('waitingFor')),
 					'tok': tok,
 					'project_dir': str(Path(candidates[0]).parent) if candidates else '',
 					'session_id': sid,
@@ -650,7 +670,7 @@ def live_codex(table):
 	return out
 
 
-def live_misc(table):
+def live_misc(table, skip_pids=()):
 	out = []
 	names = {
 		'copilot': 'P',
@@ -661,17 +681,27 @@ def live_misc(table):
 		'interpreter': '?',
 		'crush': '?',
 		'goose': '?',
+		'vibe': '?',
+		'mistral': '?',
 		'llama-server': 'L',
 		'llama-cli': 'L',
 	}
 	for pid, pi in table.items():
+		if pid in skip_pids:
+			continue
 		args = procargs(pid)
 		cand = [pi['exe']] + [os.path.basename(a) for a in args[:2]]
 		match = next((x for x in cand if x in names), None)
 		# cursor's launcher execs node with argv[0] = the name it was called by (`agent` from ai cursor and the cursor shim)
 		if match is None and any(re.search(r'/cursor-agent/versions/[^/]+/index\.js$', a) for a in args[1:3]):
 			match = 'cursor-agent'
+		# headless `claude -p` workers without a session file
 		model = ''
+		if match is None and 'claude' in cand and any(a in ('-p', '--print') for a in args[1:]):
+			match = 'claude'
+			for i, a in enumerate(args):
+				if a == '--model' and i + 1 < len(args):
+					model = args[i + 1]
 		if match is None and len(args) > 1 and os.path.basename(args[0]) == 'ollama' and args[1] == 'run':
 			match = 'ollama'
 			model = args[2] if len(args) > 2 else ''
@@ -685,20 +715,22 @@ def live_misc(table):
 					model = re.sub(r'\.gguf$', '', os.path.basename(args[i + 1]))
 		if match == 'llama-server' and table.get(pi['ppid'], {}).get('comm') == 'ollama':
 			match = 'ollama-runner'
-		letter = 'L' if match == 'ollama-runner' else names.get(match, 'L')
+		letter = 'C' if match == 'claude' else 'L' if match == 'ollama-runner' else names.get(match, 'L')
 		cwd = proc_cwd(pid)
 		out.append(
 			{
 				'pid': pid,
 				'ppid': pi['ppid'],
 				'letter': letter,
-				'name': model or os.path.basename(cwd) or match,
-				'model': match,
+				'name': (os.path.basename(cwd) or 'claude')
+				if match == 'claude'
+				else (model or os.path.basename(cwd) or match),
+				'model': model or match,
 				'since': pi['since'],
 				'status': '',
-				'state': 'idle',
+				'state': 'work' if match == 'claude' else 'idle',
 				'tok': {},
-				'misc': True,
+				'misc': match != 'claude',
 				'tty': pi['tty'],
 				'cwd': cwd,
 				'ollama_runner': match == 'ollama-runner',
@@ -707,14 +739,14 @@ def live_misc(table):
 	return out
 
 
-def copilot_usage(sessions):
+def copilot_usage(sessions, db_path=None):
 	try:
-		db = HOME / '.copilot/session-store.db'
+		db = db_path or (HOME / '.copilot/session-store.db')
 		con = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=0.1)
 		con.row_factory = sqlite3.Row
 		cols = {r['name'] for r in con.execute('PRAGMA table_info(assistant_usage_events)')}
 		scols = {r['name'] for r in con.execute('PRAGMA table_info(sessions)')}
-		if not cols or not {'session_id', 'cwd'}.issubset(scols):
+		if not {'session_id'}.issubset(cols) or not {'id', 'cwd'}.issubset(scols):
 			con.close()
 			return
 		for a in sessions:
@@ -755,7 +787,7 @@ def local_lines():
 			lines.append(
 				{
 					'name': m.get('name', 'ollama'),
-					'text': f"{m.get('name', 'ollama')} vram {int(m.get('size_vram', 0) or 0) / 1e9:.1f}G",
+					'text': f"{m.get('name', 'ollama')} vram {int(m.get('size_vram', 0) or 0) / (1 << 30):.1f}GiB",
 				}
 			)
 	except Exception:
@@ -777,11 +809,14 @@ def scan(sync=False):
 	global LIVE  # noqa: PLW0603 rebinding is atomic for the limits thread; clear+update is not
 	table = read_proc_table()
 	stamp = time.monotonic()
-	agents = live_claude(table) + live_codex(table) + live_misc(table)
+	claude = live_claude(table)
+	codex_list = live_codex(table)
+	agents = claude + codex_list + live_misc(table, {a['pid'] for a in claude + codex_list})
 	copilot_usage(agents)
 	for a in agents:
 		if a.get('misc'):
-			a['state'] = 'work' if cpu_percent(a['pid'], table, stamp) > 5 else 'idle'
+			limit = 2 if a.get('ollama_runner') else 5
+			a['state'] = 'work' if cpu_percent(a['pid'], table, stamp) > limit else 'idle'
 	for p in CPU_PREV.keys() - table.keys():
 		del CPU_PREV[p]
 	runners = [a for a in agents if a.get('ollama_runner') and a['state'] == 'work']
@@ -957,9 +992,9 @@ def render(data, width, height=None, colored=True, sel=None, owners=None):
 			name = row.get('topic') if VIEW['topic'] and row.get('topic') else row['name']
 			desc = ' ' + row['desc'] if row.get('desc') and name != row['desc'] else ''
 			# shorten the name, not the clock, when the row is too wide
-			room = width - 4 - len(indent) - len(fixed)
-			if len(name) > room:
-				name = name[: max(1, room - 1)] + '…'
+			room = width - 4 - visible_len(indent) - visible_len(fixed)
+			if visible_len(name) > room:
+				name = truncate(name, max(2, room))
 			if colored:
 				sc = {'work': g, 'wait': y, 'idle': d}[state]
 				fixed = fixed.replace(' ultracode', z + mag + ' ultracode' + z + sc)
@@ -1091,9 +1126,16 @@ def jump(pid):
 			if shown:
 				run('xdotool', 'windowactivate', shown[0])
 				return True
+			cmd = shlex.split(run('xfconf-query', '-c', 'xfce4-keyboard-shortcuts', '-p', '/commands/custom/Super_L'))
+			if cmd:
+				cmd += [session] if session else []
+			elif (script := HOME / 'documents/scripts/dropdown_terminal.sh').is_file():
+				cmd = [str(script)] + ([session] if session else [])
+			else:
+				cmd = ['xfce4-terminal', '--drop-down']
 			try:
 				subprocess.Popen(
-					[str(HOME / 'documents/scripts/dropdown_terminal.sh')] + ([session] if session else []),
+					cmd,
 					stdin=subprocess.DEVNULL,
 					stdout=subprocess.DEVNULL,
 					stderr=subprocess.DEVNULL,
@@ -1122,9 +1164,10 @@ def selftest():
 	for s in ('busy', 'shell', 'working', 'running'):
 		assert state_for_claude(s) == 'work'
 	assert state_for_claude('idle') == 'idle' and state_for_claude('permission') == 'wait'
+	assert state_for_claude('') == 'idle' and state_for_claude('', waiting='confirm') == 'wait'
 	assert state_for_claude('permission', time.time() - 2) == 'work'
-	assert visible_len('\033[32mabc\033[0m') == 3
-	assert truncate('\033[32mabcdef\033[0m', 4) == '\033[32mabc…\033[0m'
+	assert visible_len('\033[32mabc\033[0m') == 3 and visible_len('界a') == 3
+	assert truncate('\033[32mabcdef\033[0m', 4) == '\033[32mabc…\033[0m' and truncate('界abc', 3) == '界…'
 	assert clock(5) == '0:05' and clock(3725) == '1:02:05' and clock(90061) == '1d 01:01:01' and clock(-3) == '0:00'
 	assert dur(4320) == '1h12' and dur(3 * 86400 + 20 * 3600) == '3d20h' and dur(90) == '1m'
 	fake = {10: {'ppid': 1, 'ticks': 7}, 11: {'ppid': 10, 'ticks': 5}, 12: {'ppid': 11, 'ticks': 3}}
@@ -1255,6 +1298,29 @@ def selftest():
 		with tr.open('a') as f:
 			f.write(J({'type': 'custom-title', 'customTitle': 'Mine'}) + J({'type': 'ai-title', 'aiTitle': 'Later'}))
 		assert token_sum(tr)['title'] == 'Mine'
+		with tr.open('a') as f:
+			f.write(
+				J(
+					{
+						'type': 'assistant',
+						'message': {'id': 'm-syn', 'model': '<synthetic>', 'usage': {'input_tokens': 0}},
+					}
+				)
+			)
+		assert token_sum(tr)['model'] is None or token_sum(tr)['model'] != '<synthetic>'
+		cdb = Path(td) / 'copilot.db'
+		con = sqlite3.connect(cdb)
+		con.execute('CREATE TABLE sessions (id TEXT, cwd TEXT, updated_at TEXT)')
+		con.execute(
+			'CREATE TABLE assistant_usage_events (session_id TEXT, input_tokens INT, output_tokens INT, model TEXT)'
+		)
+		con.execute("INSERT INTO sessions VALUES ('s1', '/tmp/proj', '2026-11-01')")
+		con.execute("INSERT INTO assistant_usage_events VALUES ('s1', 42, 7, 'gpt-5')")
+		con.commit()
+		con.close()
+		csess = [{'pid': 1, 'letter': 'P', 'cwd': '/tmp/proj', 'tok': {}, 'model': 'copilot'}]
+		copilot_usage(csess, cdb)
+		assert csess[0]['tok'] == {'in': 42, 'out': 7} and csess[0]['model'] == 'gpt-5'
 		q = Path(td) / 'rollout.jsonl'
 		q.write_text(
 			json.dumps(
@@ -1445,6 +1511,12 @@ def selftest():
 		assert [
 			a['letter'] for a in live_misc({1: {'exe': 'node', 'ppid': 0, 'tty': 1, 'since': 0, 'comm': 'node'}})
 		] == ['U']
+		globals()['procargs'] = lambda _pid: ['claude', '-p', '--model', 'sonnet']
+		assert [
+			(a['letter'], a['model'], a['state'])
+			for a in live_misc({2: {'exe': 'claude', 'ppid': 0, 'tty': 0, 'since': 0, 'comm': 'claude'}})
+		] == [('C', 'sonnet', 'work')]
+		assert live_misc({2: {'exe': 'claude', 'ppid': 0, 'tty': 0, 'since': 0, 'comm': 'claude'}}, {2}) == []
 	finally:
 		globals()['procargs'] = real
 

@@ -76,10 +76,8 @@ VIEW = {
 	'mode': 'tree',
 	'active_only': False,
 	'split': 'off',
-	'rich': False,
 }
 BOOL_KEYS = {
-	b'e': 'rich',
 	b't': 'topic',
 	b'm': 'model',
 	b'c': 'clock',
@@ -286,19 +284,6 @@ def iso_epoch(s):
 
 
 GOLD = '\033[38;5;220m'
-MAGENTA = '\033[35m'
-PROVIDERS = {
-	'C': 'claude',
-	'X': 'codex',
-	'P': 'copilot',
-	'U': 'cursor',
-	'G': 'antigravity',
-	'V': 'vibe',
-	'O': 'opencode',
-	'D': 'aider',
-	'L': 'local model',
-}
-STATE_WORDS = {'work': 'working', 'wait': 'waiting for you', 'idle': 'idle'}
 
 
 def short_path(path):
@@ -2359,19 +2344,18 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None):
 				if room >= 3 and kind in ('tool', 'wait'):
 					step = (e.get('ts') or 0.0) - prev if prev and e.get('ts') else 0.0
 					win = (nodes.get(s) or {}).get('tok_win')
-					fi, fo = fmt(e.get('tin') or 0), fmt(e.get('out') or 0)
-					full, short = (f'in {fi} out {fo}', f'{fi}/{fo}') if e.get('tin') else (f'out {fo}', f'out {fo}')
-					if not e.get('out'):
-						full = short = ''
-					ctx = f'ctx {min(100, int(100 * e["ctx"] / win))}%' if e.get('ctx') and win else ''
-					took = dur(step) if step >= 1 else ''
-					named = ' '.join(x for x in (txt.split(':')[0] if kind == 'tool' else 'wait', took) if x)
-					# richest form that fits; the tool goes first when space is short, its call text is on the right
-					forms = ((named, full, ctx), (named, full), (named, short), (took, short), (named,), (took,))
-					tag = next(
-						(t for t in (' · '.join(x for x in f if x) for f in forms) if t and len(t) <= room),
-						named[:room],
-					)
+					# stats only (the call text on the right names the tool): step time, input, output, context
+					stats = [
+						dur(step) if step >= 1 else '',
+						f'i{fmt(e["tin"])}' if e.get('tin') else '',
+						f'o{fmt(e["out"])}' if e.get('out') else '',
+						f'ctx {min(100, int(100 * e["ctx"] / win))}%' if e.get('ctx') and win else '',
+					]
+					tag = ''
+					for item in stats:  # every whole item that fits
+						if item and len(tag) + bool(tag) + len(item) <= room:
+							tag += ' ' * bool(tag) + item
+					tag = tag or (txt.split(':')[0] if kind == 'tool' else 'wait')[:room]
 					for j, chh in enumerate(tag):
 						cells[xs + 2 + j], paint[xs + 2 + j] = chh, d + tint.get(s, '')
 		line, cur = '', ''
@@ -2428,41 +2412,20 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 	tot_out = sum(h[1].get('out', 0) for h in hosts)
 	host_str = ' + '.join(h[0] for h in hosts)
 
-	def every(nodes):
-		for n in nodes:
-			yield n
-			yield from every(n.get('children', ()))
-
-	champs = sum(
-		n.get('state') == 'work' and bool(CHAMPION_RE.search(n.get('meta') or ''))
-		for _h, hd, _l in hosts
-		for n in every(hd.get('tree') or ())
-	)
 	head = (
 		f'{b}{host_str}{z} · {tot_live} live'
 		+ (f' · {g}{tot_work} work{z}' if tot_work else '')
 		+ (f' · {y}{tot_wait} wait{z}' if tot_wait else '')
 		+ f'  {d}in{z} {fmt(tot_in)} {d}out{z} {fmt(tot_out)}'
 		+ f'  {d}[graph · feed:{FEED_FILTER[0]}]{z}'
-		+ (f'  {y}{NOTE[0]}{z}' if NOTE[1] > now else f'  {d}g back · tab feed · e cards · ? keys{z}')
+		+ (f'  {y}{NOTE[0]}{z}' if NOTE[1] > now else f'  {d}g back · tab feed · d split · ? keys{z}')
 	)
-	if VIEW['rich']:
-		head = (
-			f' {b}{host_str}{z}   {tot_live} agent{"" if tot_live == 1 else "s"}'
-			+ (f' · {g}{tot_work} working{z}' if tot_work else '')
-			+ (f' · {y}{tot_wait} waiting for you{z}' if tot_wait else '')
-			+ (f' · {GOLD if colored else ""}{champs} on a champion model{z}' if champs else '')
-			+ f'   {d}tokens{z} {fmt(tot_in)} in · {fmt(tot_out)} out'
-			+ (f'   {y}{NOTE[0]}{z}' if NOTE[1] > now else f'   {d}g back · Tab filter · e cards · ? keys{z}')
-		)
 
 	foot = []
 	if VIEW['limits']:
 		foot += [limit_row(*f, colored, now) for f in local_data.get('foot', ())] or [d + 'limits …' + z]
 	if VIEW['help']:
-		flow_key = (
-			'● tool · step time · in/out tokens  ─msg─▶ message  ╌spawn╌▶ new agent  ○ wait  dim lane: ended  e cards'
-		)
+		flow_key = '● step time, i/o tokens, ctx  ─msg─▶ message  ╌spawn╌▶ new agent  ○ wait  dim lane: ended'
 		foot += [d + x + z for x in (*LEGEND, flow_key)]
 	two_pane = width >= 96
 	# cards hold a 36-char topic, model, clock and activity; the rest goes to the flow diagram
@@ -2475,17 +2438,6 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 	first_node = None
 	left_lines = []
 	left_own = []
-
-	room0 = max(6, height - 1 - len(foot)) if height else None
-	n_cards = sum(
-		1
-		for _h, hd, loc in hosts
-		for r in flatten_tree(hd.get('tree') or [], VIEW['active_only'], COLLAPSED if loc else None)
-		if isinstance(r, dict) and not r.get('kind')
-	)
-	# full cards are 5 lines; when they would push the inspector off screen, keep one body line each
-	dense = bool(room0) and n_cards * 5 + 12 > room0
-	rich = VIEW['rich']
 
 	def emit_card(node, host_name, is_local, prefix='', is_last=True, is_root=True):
 		nonlocal inspected, inspected_host, first_node
@@ -2512,90 +2464,13 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		lcol = COLORS.get(letter, '') if colored else ''
 		is_sel = node is inspected  # subagents share their session's pid; highlight one card
 		champ = colored and state == 'work' and bool(CHAMPION_RE.search(node.get('meta') or ''))
-		edge = '' if is_root else prefix + ('└─▶ ' if is_last else '├─▶ ')
-		cont = '' if is_root else prefix + ('    ' if is_last else '│   ')
-		card_w = max(24, left_w - visible_len(edge))
-		inner_w = card_w - 4
-		if not rich:
-			emit_classic(
-				node,
-				kids,
-				is_collapsed,
-				state,
-				letter,
-				ind,
-				sc,
-				lcol,
-				is_sel,
-				champ,
-				prefix,
-				is_last,
-				is_root,
-				is_local,
-			)
-			return emit_kids(kids, is_collapsed, cont, host_name, is_local)
-		bcol = (GOLD if champ else '\033[1;97m' if is_sel else sc if state == 'work' else d) if colored else ''
-
-		# the title sits in the top border: state and topic on the left, the model on the right
-		label = node.get('topic') if VIEW['topic'] and node.get('topic') else node.get('name', '?')
-		if is_collapsed:
-			label = f'{label} (+{count_descendants(node)})'
-		meta = (node.get('meta') or '') if VIEW['model'] else ''
-		mtag = f' {model_style(meta, state, colored) or d}{meta}{z} ' if meta else ''
-		title = f' {sc}{ind}{z} {b if is_sel else ""}{truncate(label, max(6, card_w - 10 - visible_len(mtag)))}{z} '
-		fill = max(1, card_w - 4 - visible_len(title) - visible_len(mtag))
-		lines = [f'{edge}{bcol}╭─{z}{title}{bcol}{"─" * fill}{z}{mtag}{bcol}─╮{z}']
-
-		who = f'{node.get("name") or "sub"} agent' if letter == 'A' else PROVIDERS.get(letter, 'agent')
-		bits = [f'{lcol}{who}{z}', f'{sc}{STATE_WORDS.get(state, state)}{z}']
-		if VIEW['clock'] and node.get('since'):
-			bits.append(f'{d}up {dur(now - node["since"])}{z}')
-		if node.get('cwd'):
-			bits.append(f'{d}{short_path(node["cwd"])}{z}')
-		if kids:
-			busy = sum(ch.get('state') == 'work' for ch in kids)
-			bits.append(
-				f'{d}{len(kids)} agent{"" if len(kids) == 1 else "s"}{z}' + (f' {g}{busy} working{z}' if busy else '')
-			)
-		info = f' {d}·{z} '.join(bits)
-		act = f'{g}→{z} {node["act"]}' if VIEW['activity'] and node.get('act') else ''
-		nums = []
-		if VIEW['tokens'] and (node.get('tok_in') is not None or node.get('tok_out') is not None):
-			nums.append(f'{fmt(node.get("tok_in") or 0)} in · {fmt(node.get("tok_out") or 0)} out')
-			if node.get('tok_cache'):
-				nums.append(f'{fmt(node["tok_cache"])} cached')
-		bar = ctx_bar(node.get('tok_ctx'), node.get('tok_win'), 10)
-		if bar:
-			nums.append(f'ctx {bar}')
-		body = [act or info] if dense else [info, act, d + ' · '.join(nums) + z if nums else '']
-		for x in body:
-			if x:
-				lines.append(f'{cont}{bcol}│{z} {pad_to(x, inner_w)} {bcol}│{z}')
-		stem = '┬' if kids and not is_collapsed else '─'
-		lines.append(f'{cont}{bcol}╰─{stem}{"─" * max(0, card_w - 4)}╯{z}')
-
-		pid_own = node.get('pid') if is_local else None
-		for ln in lines:
-			left_lines.append(ln)
-			left_own.append(pid_own)
-
-		emit_kids(kids, is_collapsed, cont, host_name, is_local)
-
-	def emit_kids(kids, is_collapsed, cont, host_name, is_local):
-		if is_collapsed:
-			return
-		# the child's ├─▶ hangs straight down from this card's ┬
-		for i, ch in enumerate(kids):
-			emit_card(ch, host_name, is_local, cont + '  ', i == len(kids) - 1, False)
-
-	def emit_classic(
-		node, kids, is_collapsed, state, letter, ind, sc, lcol, is_sel, champ, prefix, is_last, is_root, is_local
-	):
+		# the branch arrow points at the title row; its trunk hangs from the parent's ┬
 		top_pre = '' if is_root else prefix + '│   '
 		edge = '' if is_root else prefix + ('└─▶ ' if is_last else '├─▶ ')
 		cont = '' if is_root else prefix + ('    ' if is_last else '│   ')
 		card_w = max(24, left_w - visible_len(edge))
 		inner_w = card_w - 4
+
 		label = node.get('topic') if VIEW['topic'] and node.get('topic') else node.get('name', '?')
 		if is_collapsed:
 			label = f'{label} (+{count_descendants(node)})'
@@ -2606,15 +2481,31 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		title_room = max(6, inner_w - visible_len(right_meta) - 5)
 		hdr_left = f'{sc}{ind}{z} {lcol}{letter}{z} {b if is_sel else sc}{truncate(label, title_room)}{z}'
 		hdr_body = hdr_left + ' ' * max(1, inner_w - visible_len(hdr_left) - visible_len(right_meta)) + right_meta
-		nums = []
+
+		# second line: what it is doing (where it is, when idle) on the left, every stat that fits on the right
+		act = VIEW['activity'] and node.get('act')
+		left = f'→ {node["act"]}' if act else short_path(node['cwd']) if node.get('cwd') else ''
+		stats = {}
 		if VIEW['tokens'] and (node.get('tok_in') is not None or node.get('tok_out') is not None):
-			nums.append(f'{fmt(node.get("tok_in") or 0)}/{fmt(node.get("tok_out") or 0)}')
+			stats['io'] = f'i{fmt(node.get("tok_in") or 0)} o{fmt(node.get("tok_out") or 0)}'
+		if VIEW['tokens'] and node.get('tok_cache'):
+			stats['cache'] = f'cache {fmt(node["tok_cache"])}'
 		if node.get('tok_ctx') and node.get('tok_win'):
-			nums.append(f'ctx {min(100, int(100 * node["tok_ctx"] / node["tok_win"]))}%')
-		num_txt = ' · '.join(nums)
-		act = f'→ {node["act"]}' if VIEW['activity'] and node.get('act') else ''
-		act = truncate(act, max(0, inner_w - visible_len(num_txt) - (2 if num_txt else 0))) if act else ''
-		body_txt = act + ' ' * max(0, inner_w - visible_len(act) - visible_len(num_txt)) + d + num_txt + z
+			stats['ctx'] = f'ctx {min(100, int(100 * node["tok_ctx"] / node["tok_win"]))}%'
+		if kids:
+			busy = sum(ch.get('state') == 'work' for ch in kids)
+			stats['kids'] = f'{len(kids)} agent{"" if len(kids) == 1 else "s"}' + (f' {busy} busy' if busy else '')
+		keep = min(visible_len(left), 24)  # room left for the activity
+		chosen = set()
+		for key in ('io', 'ctx', 'kids', 'cache'):  # most useful first; shown in a fixed order
+			trial = ' · '.join(stats[k] for k in stats if k in chosen or k == key)
+			if key in stats and visible_len(trial) + (keep + 2 if keep else 0) <= inner_w:
+				chosen.add(key)
+		num_txt = ' · '.join(stats[k] for k in stats if k in chosen)
+		left = truncate(left, max(0, inner_w - visible_len(num_txt) - (2 if num_txt else 0))) if left else ''
+		gap = ' ' * max(0, inner_w - visible_len(left) - visible_len(num_txt))
+		body_txt = ('' if act else d) + left + z + gap + d + num_txt + z
+
 		bcol = (GOLD if champ else y if is_sel else sc if state == 'work' else d) if colored else ''
 		tl, hbar, tr, vl, bl, br, fork = (
 			('┏', '━', '┓', '┃', '┗', '┛', '┯') if is_sel else ('┌', '─', '┐', '│', '└', '┘', '┬')
@@ -2623,7 +2514,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 			f'{top_pre}{bcol}{tl}{hbar * (card_w - 2)}{tr}{z}',
 			f'{edge}{bcol}{vl}{z} {pad_to(hdr_body, inner_w)} {bcol}{vl}{z}',
 		]
-		if act or num_txt:
+		if left or num_txt:
 			lines.append(f'{cont}{bcol}{vl}{z} {pad_to(body_txt, inner_w)} {bcol}{vl}{z}')
 		stem = fork if kids and not is_collapsed else hbar
 		lines.append(f'{cont}{bcol}{bl}{hbar}{stem}{hbar * max(0, card_w - 4)}{br}{z}')
@@ -2631,6 +2522,12 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		for ln in lines:
 			left_lines.append(ln)
 			left_own.append(pid_own)
+
+		if is_collapsed:
+			return
+		# the child's ├─▶ hangs straight down from this card's ┬
+		for i, ch in enumerate(kids):
+			emit_card(ch, host_name, is_local, cont + '  ', i == len(kids) - 1, False)
 
 	for hname, hdata, is_local in hosts:
 		if len(hosts) > 1:
@@ -2659,12 +2556,9 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 	merged_ev.sort(key=lambda e: e.get('ts', 0.0), reverse=True)
 
 	insp_w = left_w if two_pane else width
-	insp_lines = [f'{b}INSPECTOR{z} {d}· {inspected_host}{z}' if rich else f'{b}INSPECTOR{z} {d}({inspected_host}){z}']
+	insp_lines = [f'{b}INSPECTOR{z} {d}({inspected_host}){z}']
 
-	def row(key, val):
-		insp_lines.append(truncate(f'{d}{key:<9}{z}{val}', insp_w))
-
-	if inspected and not rich:
+	if inspected:
 		st = inspected.get('state', 'idle')
 		sc = {'work': g, 'wait': y, 'idle': d}.get(st, '') if colored else ''
 		lname = inspected.get('topic') or inspected.get('name', '?')
@@ -2686,42 +2580,6 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		)
 		if inspected.get('act'):
 			insp_lines.append(f'{d}now  {z} {g}→{z} {truncate(inspected["act"], max(8, insp_w - 8))}')
-	elif inspected:
-		st = inspected.get('state', 'idle')
-		sc = {'work': g, 'wait': y, 'idle': d}.get(st, '') if colored else ''
-		lname = inspected.get('topic') or inspected.get('name') or '?'
-		insp_lines += [f'{b}{x}{z}' for x in textwrap.wrap(lname, max(10, insp_w), max_lines=2, placeholder=' …')]
-		letter = inspected.get('letter', '?')
-		who = f'{inspected.get("name") or "sub"} agent' if letter == 'A' else PROVIDERS.get(letter, 'agent')
-		if inspected.get('meta'):
-			row('model', f'{model_style(inspected["meta"], st, colored)}{inspected["meta"]}{z}')
-		up = f' · up {dur(now - inspected["since"])}' if inspected.get('since') else ''
-		row('state', f'{sc}{STATE_WORDS.get(st, st)}{z}{up} · {who} · pid {inspected.get("pid") or "-"}')
-		if inspected.get('cwd'):
-			row('folder', short_path(inspected['cwd']))
-		if inspected.get('tok_line'):
-			row('tokens', inspected['tok_line'])
-		bar = ctx_bar(inspected.get('tok_ctx'), inspected.get('tok_win'), 20)
-		if bar:
-			row('context', bar)
-		kids = inspected.get('children') or []
-		if kids:
-			busy = sum(ch.get('state') == 'work' for ch in kids)
-			row('agents', f'{len(kids)} under it' + (f' · {g}{busy} working{z}' if busy else ''))
-		mine = [e for e in merged_ev if e.get('nid') and e.get('nid') == inspected.get('nid')]
-		tools = {}
-		for e in mine:
-			if e.get('kind') == 'tool':
-				name = (e.get('text') or '?').split(':')[0]
-				tools[name] = tools.get(name, 0) + 1
-		if tools:
-			row('tools', ' · '.join(f'{k} {v}' for k, v in sorted(tools.items(), key=lambda kv: -kv[1])[:5]))
-		sent = sum(e.get('kind') == 'msg' for e in mine)
-		spawned = sum(e.get('kind') == 'spawn' for e in mine)
-		if sent or spawned:
-			row('comms', f'{y}{sent} sent{z} · {MAGENTA if colored else ""}{spawned} spawned{z}')
-		if inspected.get('act'):
-			row('now', f'{g}→{z} {inspected["act"]}')
 	else:
 		insp_lines.append(d + 'no live agents to inspect' + z)
 
@@ -2732,8 +2590,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		sel_pid = inspected.get('pid')
 		merged_ev = [e for e in merged_ev if e.get('pid') == sel_pid]
 
-	tabs = '  '.join(f'{b}[{x}]{z}' if x == filt else f'{d}{x}{z}' for x in FEED_MODES)
-	feed_hdr = f'{b}FLOW{z}   {tabs}   {d}Tab switches{z}' if rich else f'{b}LIVE FLOW & COMMS{z} {d}[{filt} · Tab]{z}'
+	feed_hdr = f'{b}LIVE FLOW & COMMS{z} {d}[{filt} · Tab]{z}'
 	room = max(6, height - 1 - len(foot)) if height else None
 	if not room:
 		flow_h = 41
@@ -3754,19 +3611,14 @@ def selftest():
 	assert lf[1].split() == ['1', 'call', '1', 'call'], lf
 	assert '● Read ' in lf[2] and lf[4].count('Bash') == 1, lf  # tagged beside the dot, never past the last lane
 	steps = [dict(life_ev[0], ts=t9 - 30), dict(life_ev[0], ts=t9 - 18, text='Bash: y', tin=3400, out=1200), life_ev[2]]
-	assert '● Bash 12s · in 3.4k out 1.2k' in flow_diagram(steps, [('h', [lead])], 90, 10, False, 0)[3]
-	assert '● Bash 12s · 3.4k/1.2k' in flow_diagram(steps, [('h', [lead])], 55, 10, False, 0)[3]
-	assert '● 12s · 3.4k/1.2k ' in flow_diagram(steps, [('h', [lead])], 44, 10, False, 0)[3]
+	assert '● 12s i3.4k o1.2k ' in flow_diagram(steps, [('h', [lead])], 90, 10, False, 0)[3]
+	assert '● 12s i3.4k ' in flow_diagram(steps, [('h', [lead])], 38, 10, False, 0)[3]
 	assert lf[2].count('│') == 0 and '╌' in lf[3] and lf[4].count('│') == 1 and lf[4].count('●') == 1, lf
-	# the alternate card style (e): rounded cards titled in the border, same width and tree rules
-	VIEW['rich'] = True
-	rowners = []
-	rout = render_graph(gdata, {}, 120, 30, False, sel=1, owners=rowners).split('\n')
-	assert len(rout) == 30 and len(rowners) == 30 and all(visible_len(ln) <= 120 for ln in rout), rout
-	assert any('╭─' in ln and 'root' in ln for ln in rout) and any('FLOW' in ln for ln in rout), rout
-	rfork = next(i for i, ln in enumerate(rout) if '╰─┬' in ln)
-	assert rout[rfork].index('┬') == rout[rfork + 1].index('├'), rout[rfork : rfork + 2]
-	VIEW['rich'] = False
+	# a card's second line: the folder when idle, then every stat that fits
+	full_root = dict(deep_tree[0], tok_in=420000, tok_out=154000, tok_cache=13000000, tok_ctx=4e5, tok_win=1e6)
+	card = render_graph({**gdata, 'tree': [dict(full_root, cwd=str(HOME / 'proj'))]}, {}, 200, 30, False, sel=1)
+	line2 = next(ln for ln in card.split('\n') if 'i420k o154k' in ln)
+	assert all(x in line2 for x in ('~/proj', 'cache 13M', 'ctx 40%', '2 agents 1 busy')), line2
 	gnarrow = render_graph(gdata, {}, 64, 18, False, sel=1).split('\n')
 	assert len(gnarrow) == 18 and any('LIVE FLOW & COMMS' in ln for ln in gnarrow)
 	VIEW.clear()

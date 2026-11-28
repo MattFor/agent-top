@@ -38,23 +38,23 @@ agent-top --selftest                           # run self-tests
 
 ### Keys
 
-| Key              | Action                                   |
-| ---------------- | ---------------------------------------- |
-| v                | cycle view mode (tree/compact/wide/graph)|
-| g                | toggle fullscreen flow & comms graph     |
-| Tab              | filter flow diagram (all/comms/selected) |
-| f                | toggle active-only filter                |
-| d                | cycle multi-host split (off/stack/side)  |
-| x / Space        | collapse or expand selected subtree  |
-| t                | topic instead of the session name    |
-| m                | model and effort                     |
-| c                | run time                             |
-| a                | current tool call                    |
-| i                | tokens                               |
-| s                | plan limits                          |
-| ?                | key help                             |
-| ↑↓ / j k / wheel | select                               |
-| Enter / click    | jump to the session                  |
+| Key              | Action                                    |
+| ---------------- | ----------------------------------------- |
+| v                | cycle view mode (tree/compact/wide/graph) |
+| g                | toggle fullscreen flow & comms graph      |
+| Tab              | filter flow diagram (all/comms/selected)  |
+| f                | toggle active-only filter                 |
+| d                | cycle multi-host split (off/stack/side)   |
+| x / Space        | collapse or expand selected subtree       |
+| t                | topic instead of the session name         |
+| m                | model and effort                          |
+| c                | run time                                  |
+| a                | current tool call                         |
+| i                | tokens                                    |
+| s                | plan limits                               |
+| ?                | key help                                  |
+| ↑↓ / j k / wheel | select                                    |
+| Enter / click    | jump to the session                       |
 
 ### Multi-host config
 
@@ -64,7 +64,10 @@ Toggles and optional remote hosts live in `~/.config/agent-top/config.json`:
 {
   "remotes": [
     "user@workstation",
-    { "name": "server", "cmd": ["ssh", "-o", "BatchMode=yes", "server", "~/.local/bin/agent-top --json"] }
+    {
+      "name": "server",
+      "cmd": ["ssh", "-o", "BatchMode=yes", "server", "~/.local/bin/agent-top --json"]
+    }
   ]
 }
 ```

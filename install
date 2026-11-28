@@ -8,8 +8,8 @@ cp agent-top agent-top-toggle "$HOME/.local/bin/"
 chmod 755 "$HOME/.local/bin/agent-top" "$HOME/.local/bin/agent-top-toggle"
 # xfconfd caches settings, so the bindings go through xfconf-query rather than the XML file.
 bind_key() {
-    xfconf-query -c xfce4-keyboard-shortcuts -p "$1" -s "$2" 2>/dev/null ||
-        xfconf-query -c xfce4-keyboard-shortcuts -p "$1" -n -t string -s "$2"
+    xfconf-query -c xfce4-keyboard-shortcuts -p "$1" -s "$2" 2>/dev/null \
+        || xfconf-query -c xfce4-keyboard-shortcuts -p "$1" -n -t string -s "$2"
 }
 bind_key '/commands/custom/<Super>z' "$HOME/.local/bin/agent-top-toggle"
 bind_key '/commands/custom/<Super><Shift>z' "$HOME/.local/bin/agent-top-toggle --full"

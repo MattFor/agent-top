@@ -493,7 +493,8 @@ def token_sum(path):
 				blocks = [b for b in m.get('content') or () if isinstance(b, dict)]
 				for b in blocks:
 					if b.get('type') in ('tool_use', 'server_tool_use'):
-						push_event(events, classify_tool_event(b.get('name'), b.get('input'), ts))
+						ev = classify_tool_event(b.get('name'), b.get('input'), ts)
+						push_event(events, dict(ev, out=vals['out'], ctx=vals['ctx']))
 				if blocks:
 					st['doing'] = block_brief(blocks[-1])
 			except Exception:
@@ -1745,6 +1746,8 @@ def scan(sync=False):
 				'pid': pid,
 				'nid': nid,
 				'host': HOST,
+				'out': ev.get('out'),
+				'ctx': ev.get('ctx'),
 			}
 			tagged.append(item)
 			all_events.append(item)
@@ -2253,7 +2256,7 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None):
 	if len(lanes) > cap:
 		keep = set(sorted(lanes, key=used.get)[-cap:])
 		lanes = [k for k in lanes if k in keep]
-	lane_w = min(22, max(4, (avail - 1) // max(1, len(lanes) - 1)))
+	lane_w = min(30, max(4, (avail - 1) // max(1, len(lanes) - 1)))
 	col = {k: i * lane_w for i, k in enumerate(lanes)}
 	tint = {k: LANE_COLORS[i % len(LANE_COLORS)] if colored else '' for i, k in enumerate(lanes)}
 	for k in lanes:
@@ -2309,7 +2312,9 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None):
 			0, ' ' * ts_w + ''.join(pad_to(f'{b}{k[0]}{z}', e - col[k]) for k, e in zip(starts, ends, strict=True))
 		)
 	blocks = []
+	seen_at = {}
 	for i, (e, s, t) in enumerate(rows):
+		prev, seen_at[s] = seen_at.get(s), e.get('ts') or 0.0
 		cells, paint = [' '] * span, [''] * span
 		for k, x in col.items():
 			if life[k][0] <= i <= life[k][1]:
@@ -2339,6 +2344,22 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None):
 				mark, note, ncol = ('●', y if kind == 'msg' else m), f'{who}{kind} → {peer}: {txt}', ''
 			if xs is not None:
 				cells[xs], paint[xs] = mark
+				# beside the dot, inside its own lane gap: the tool and how long since this agent's previous step
+				room = lane_w - 3 if xs + lane_w < span else 0
+				if room >= 3 and kind in ('tool', 'wait'):
+					step = (e.get('ts') or 0.0) - prev if prev and e.get('ts') else 0.0
+					win = (nodes.get(s) or {}).get('tok_win')
+					parts = [
+						(txt.split(':')[0] if kind == 'tool' else 'wait') + (f' {dur(step)}' if step >= 1 else ''),
+						f'{fmt(e["out"])} out' if e.get('out') else '',
+						f'ctx {min(100, int(100 * e["ctx"] / win))}%' if e.get('ctx') and win else '',
+					]
+					tag = parts[0][:room]
+					for part in parts[1:]:  # whole items only
+						if part and len(tag) + 3 + len(part) <= room:
+							tag += ' · ' + part
+					for j, chh in enumerate(tag):
+						cells[xs + 2 + j], paint[xs + 2 + j] = chh, d + tint.get(s, '')
 		line, cur = '', ''
 		for chh, p in zip(cells, paint, strict=True):
 			if p != cur:
@@ -3715,6 +3736,9 @@ def selftest():
 	]
 	lf = flow_diagram(life_ev, [('h', [lead])], 70, 10, False, 0)
 	assert lf[1].split() == ['1', 'call', '1', 'call'], lf
+	assert '● Read ' in lf[2] and lf[4].count('Bash') == 1, lf  # tagged beside the dot, never past the last lane
+	steps = [dict(life_ev[0], ts=t9 - 30), dict(life_ev[0], ts=t9 - 18, text='Bash: y', out=1200), life_ev[2]]
+	assert '● Bash 12s · 1.2k out' in flow_diagram(steps, [('h', [lead])], 90, 10, False, 0)[3]
 	assert lf[2].count('│') == 0 and '╌' in lf[3] and lf[4].count('│') == 1 and lf[4].count('●') == 1, lf
 	# the alternate card style (e): rounded cards titled in the border, same width and tree rules
 	VIEW['rich'] = True

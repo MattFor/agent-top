@@ -2231,7 +2231,12 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 			def near(ks):
 				return min(ks, key=lambda k: abs((nodes[k].get('since') or 0.0) - ts), default=None)
 
-			hit = near([k for k in cands if oneline(nodes[k].get('topic'), 200) == want])
+			def same(topic):
+				# a topic is cut to 36 characters, the event text to 160: a cut one matches as a prefix
+				tp = oneline(topic, 200)
+				return tp == want or (tp.endswith('…') and want.startswith(tp[:-1]))
+
+			hit = near([k for k in cands if same(nodes[k].get('topic'))])
 			if not hit:
 				# by name only for a child that started with this spawn: a live sibling of the same type is not it
 				born = [k for k in cands if -5 < (nodes[k].get('since') or 0.0) - ts < 60]
@@ -3789,6 +3794,11 @@ def selftest():
 	assert len(listed) == 2 and '╌spawn▶' in listed[0] and '─msg▶' in listed[1] and '● root' in listed[1], listed
 	busy = [dict(gev[1], ts=t9 - 20 + i, kind='tool', text=f'Bash: {i}', nid=f'n{i}', src=f'a{i}') for i in range(12)]
 	assert all('│' not in ln for ln in flow_diagram(busy, [('laptop', [])], 60, 20, False, 0)), 'auto list'
+	# a long task: the child's topic is cut to 36 characters, the spawn's text is not
+	task = 'Refresh the agent-top vault entry after the arrow fix'
+	longk = dict(kid, topic=oneline(task, 36), since=t9 - 400)
+	long_fl = flow_diagram([dict(life_ev[1], text=task)], [('h', [dict(lead, children=[longk])])], 90, 10, False, 0)
+	assert '╌▶' in long_fl[2] and long_fl[0].endswith('a…'), long_fl
 	# l forces lanes: as many as fit, the most recent kept, still within the width
 	VIEW['lanes'] = True
 	crew = [{'nid': f'n{i}', 'name': f'a{i}', 'state': 'work', 'since': t9 - 99, 'children': []} for i in range(12)]
@@ -4111,8 +4121,7 @@ def main():
 					else:
 						cur = VIEW['split'] if VIEW['split'] in SPLIT_MODES else 'off'
 						VIEW['split'] = SPLIT_MODES[(SPLIT_MODES.index(cur) + 1) % len(SPLIT_MODES)]
-						if not opts['mode']:
-							save_view()
+						save_view(saved_mode)
 						SHOW_SPLIT.set() if VIEW['split'] != 'off' else SHOW_SPLIT.clear()
 				elif k in (b'x', b' ') and sel is not None:
 					nid = f'p:{sel}'

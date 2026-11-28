@@ -2674,9 +2674,12 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 			insp_lines.append(f'{d}tok  {z} {inspected["tok_line"]}' + (f'  {bar}' if bar else ''))
 		if inspected.get('cwd'):
 			insp_lines.append(f'{d}dir  {z} {short_path(inspected["cwd"])}')
+		# the node keeps its own last calls: with many agents busy the shared feed's newest 150 can hold none of them
+		own = inspected.get('events') or []
+		seen = {(e.get('ts'), e.get('text')) for e in own}
+		feed = (e for e in merged_ev if e.get('nid') and e.get('nid') == inspected.get('nid'))
 		mine = sorted(
-			(e for e in merged_ev if e.get('nid') and e.get('nid') == inspected.get('nid')),
-			key=lambda e: e.get('ts', 0.0),
+			[*own, *(e for e in feed if (e.get('ts'), e.get('text')) not in seen)], key=lambda e: e.get('ts', 0.0)
 		)
 		tools = {}
 		for e in mine:
@@ -3769,6 +3772,12 @@ def selftest():
 	# the inspector shows the inspected agent's own calls in its spare rows
 	insp = render_graph({**gdata, 'events': gev}, {}, 120, 34, False, sel=1).split('\n')
 	assert any(ln.startswith('recent') for ln in insp) and any('check lock' in ln.split('│')[0] for ln in insp), insp
+	# also when the shared feed has dropped them (it keeps the newest 150 of all agents), without doubling any
+	quiet = render_graph(
+		{**gdata, 'tree': [dict(deep_tree[0], events=gev)], 'events': gev[1:]}, {}, 120, 34, False, sel=1
+	)
+	left = [ln.split('│')[0] for ln in quiet.split('\n')]
+	assert sum('check lock' in ln for ln in left) == 1 and sum('run tests' in ln for ln in left) == 1, left
 	gnarrow = render_graph(gdata, {}, 64, 18, False, sel=1).split('\n')
 	assert len(gnarrow) == 18 and any('LIVE FLOW & COMMS' in ln for ln in gnarrow)
 	VIEW.clear()

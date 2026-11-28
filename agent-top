@@ -2194,7 +2194,7 @@ def fmt_ts(ts):
 LANE_COLORS = ('\033[36m', '\033[32m', '\033[94m', '\033[37m', '\033[96m', '\033[92m')
 
 
-def flow_diagram(events, trees, width, height, colored, tick, sel=None):
+def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=False):
 	"""Sequence diagram of the newest events, oldest at top: a lifeline per agent, msg/spawn arrows, tool calls as dots."""
 	y, m, d, b, z = ('\033[33m', '\033[35m', '\033[2m', '\033[1m', RESET) if colored else ('',) * 5
 	nodes, kids, names = {}, {}, {}
@@ -2250,20 +2250,48 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None):
 	lanes = sorted(used, key=lambda k: (rank.get(k[0], len(rank)), order.get(k, len(order))))
 	ts_w, avail = 9, width - 9 - max(16, width // 3)
 	cap = max(1, 1 + (avail - 1) // 10)
-	if len(lanes) > cap:
-		keep = set(sorted(lanes, key=used.get)[-cap:])
-		lanes = [k for k in lanes if k in keep]
-	lane_w = min(30, max(4, (avail - 1) // max(1, len(lanes) - 1)))
 	stems = {}
 	for k in lanes:
 		hit = re.match(r'[\w.-]{2,16}[:/]', label(k))
 		stems[k] = hit.group(0) if hit else ''
 	shared = {s for s in stems.values() if s and list(stems.values()).count(s) > 1}
-	col = {k: i * lane_w for i, k in enumerate(lanes)}
+
+	def short(k):
+		return label(k)[len(stems[k]) :] if stems.get(k) in shared else label(k)
+
 	tint = {k: LANE_COLORS[i % len(LANE_COLORS)] if colored else '' for i, k in enumerate(lanes)}
 	for k in lanes:
 		if colored and k in nodes and CHAMPION_RE.search(nodes[k].get('meta') or ''):
 			tint[k] = GOLD
+	if compact or len(lanes) > cap:
+		# more agents than readable lifelines: one line per event, the agent named in its own colour
+		who_w = max(10, min(24, width // 5))
+		listed, seen = [], {}
+		for e, s, t in rows:
+			at = e.get('ts') or 0.0
+			prev, seen[s] = seen.get(s), at
+			step = at - prev if prev and at else 0.0
+			stats = [dur(step) if step >= 1 else '']
+			stats += [f'i{fmt(e["tin"])}' if e.get('tin') else '', f'o{fmt(e["out"])}' if e.get('out') else '']
+			kind, txt = e.get('kind'), e.get('text') or ''
+			peer = f'{tint.get(t, "")}{short(t) if t else e.get("dst") or "?"}{z}'
+			body = (
+				f'{y}─msg▶{z} {peer}: {txt}'
+				if kind == 'msg'
+				else f'{m}╌spawn▶{z} {peer}: {txt}'
+				if kind == 'spawn'
+				else f'{y}{txt} {e.get("dst") or ""}{z}'
+				if kind == 'wait'
+				else f'{d}{tint.get(s, "")}{txt}{z}'
+			)
+			who = pad_to(f'{tint.get(s, "")}{b if s == sel else ""}● {short(s)}{z}', who_w)
+			listed.append(f'{d}{fmt_ts(at)}{z} {who} {d}{pad_to(" ".join(x for x in stats if x), 16)}{z} {body}')
+		return listed[-max(1, height) :]
+	if len(lanes) > cap:
+		keep = set(sorted(lanes, key=used.get)[-cap:])
+		lanes = [k for k in lanes if k in keep]
+	lane_w = min(30, max(4, (avail - 1) // max(1, len(lanes) - 1)))
+	col = {k: i * lane_w for i, k in enumerate(lanes)}
 	# a lifeline runs only while its agent exists: from its spawn (or the top) to the bottom, or to its last event once ended
 	t0 = rows[0][0].get('ts', 0.0) if rows else 0.0
 	life = {}
@@ -2284,8 +2312,7 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None):
 		st = (n or {}).get('state')
 		ind = SPINNER[tick % len(SPINNER)] if st == 'work' else ('●' if tick % 4 < 2 else ' ') if st == 'wait' else '·'
 		last = i == len(lanes) - 1
-		name = label(k)[len(stems[k]) :] if stems[k] in shared else label(k)
-		cell = truncate(f'{ind} {name}', max(lane_w - 1, width - visible_len(hdr)) if last else lane_w - 1)
+		cell = truncate(f'{ind} {short(k)}', max(lane_w - 1, width - visible_len(hdr)) if last else lane_w - 1)
 		cell = f'{b if k == sel else ""}{tint[k] if n else d}{cell}{z}'
 		hdr += cell if last else pad_to(cell, lane_w)
 	# under each lifeline's head: what that agent did in this window and how full its context is
@@ -2555,10 +2582,11 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 			right = ' '.join(x if x is model else f'{d}{x}{z}' for x in parts if x)
 			if left_w - visible_len(lead) - visible_len(right) >= 18:
 				break
+		room = max(4, left_w - visible_len(lead) - visible_len(right) - 1)
 		act = f'  {d}→ {node["act"]}{z}' if VIEW['activity'] and node.get('act') else ''
-		mid = truncate(
-			f'{b if is_sel else sc}{label}{z}{act}', max(4, left_w - visible_len(lead) - visible_len(right) - 1)
-		)
+		if act and room - visible_len(label) < 16:  # a squeezed "→ Rea…" says nothing
+			act = ''
+		mid = truncate(f'{b if is_sel else sc}{label}{z}{act}', room)
 		row = lead + mid + ' ' * max(1, left_w - visible_len(lead) - visible_len(mid) - visible_len(right)) + right
 		if is_sel:
 			row = '\033[7m' + row.replace(z, z + '\033[7m') + z if colored else '>' + row[1:]
@@ -2628,6 +2656,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 
 	insp_w = left_w if two_pane else width
 	insp_lines = [f'{b}INSPECTOR{z} {d}({inspected_host}){z}']
+	insp_recent = []
 
 	if inspected:
 		st = inspected.get('state', 'idle')
@@ -2643,6 +2672,36 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		if inspected.get('tok_line'):
 			bar = ctx_bar(inspected.get('tok_ctx'), inspected.get('tok_win'), 10)
 			insp_lines.append(f'{d}tok  {z} {inspected["tok_line"]}' + (f'  {bar}' if bar else ''))
+		if inspected.get('cwd'):
+			insp_lines.append(f'{d}dir  {z} {short_path(inspected["cwd"])}')
+		mine = sorted(
+			(e for e in merged_ev if e.get('nid') and e.get('nid') == inspected.get('nid')),
+			key=lambda e: e.get('ts', 0.0),
+		)
+		tools = {}
+		for e in mine:
+			if e.get('kind') == 'tool':
+				name = (e.get('text') or '?').split(':')[0]
+				tools[name] = tools.get(name, 0) + 1
+		if tools:
+			top_tools = sorted(tools.items(), key=lambda kv: -kv[1])[:6]
+			insp_lines.append(f'{d}tools{z} ' + ' · '.join(f'{k} {v}' for k, v in top_tools))
+		# its own calls, newest first: they fill whatever rows the inspector has spare
+		prev = None
+		for e in mine:
+			at = e.get('ts') or 0.0
+			step, prev = (at - prev if prev and at else 0.0), at
+			stats = ' '.join(
+				x
+				for x in (
+					dur(step) if step >= 1 else '',
+					f'i{fmt(e["tin"])}' if e.get('tin') else '',
+					f'o{fmt(e["out"])}' if e.get('out') else '',
+				)
+				if x
+			)
+			insp_recent.append(f'{d}{fmt_ts(at)} {pad_to(stats, 16)}{z} {e.get("text") or ""}')
+		insp_recent.reverse()
 		ev_list = inspected.get('events') or []
 		spawns = sum(1 for e in ev_list if e.get('kind') == 'spawn')
 		msgs = sum(1 for e in ev_list if e.get('kind') == 'msg')
@@ -2672,7 +2731,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 	if merged_ev:
 		trees = [(h, hd.get('tree') or []) for h, hd, _ in hosts]
 		sel_key = (inspected_host, inspected.get('nid')) if inspected else None
-		flow = flow_diagram(merged_ev, trees, right_w, flow_h, colored, tick, sel_key)
+		flow = flow_diagram(merged_ev, trees, right_w, flow_h, colored, tick, sel_key, compact=dense)
 	else:
 		flow = [d + ('no inter-agent comms yet' if filt == 'comms' else 'no recent tool/comm events') + z]
 
@@ -2680,6 +2739,9 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		insp_block = [d + ('─' * left_w) + z, *insp_lines]
 		if room is not None:
 			left_lines, left_own = window(left_lines, left_own, max(3, room - len(insp_block)))
+			spare = room - len(left_lines) - len(insp_block)
+			if spare > 1 and insp_recent:
+				insp_block += [f'{d}recent{z}', *insp_recent[: spare - 1]]
 		left_lines += insp_block
 		left_own += [None] * len(insp_block)
 		right_lines = [feed_hdr, *flow]
@@ -3699,6 +3761,14 @@ def selftest():
 	scrolled = render_graph({**gdata, 'tree': crowd}, {}, 120, 30, False, sel=None).split('\n')
 	assert '▲ 10 more above' in scrolled[1] and 'project:p5 ' in scrolled[2], scrolled[:3]
 	GRAPH.update(top=0, sel=None)
+	# many agents: the flow becomes one line per event, by itself when lanes would not stay readable
+	listed = flow_diagram(gev, [('laptop', gdeep)], 120, 10, False, 0, compact=True)
+	assert len(listed) == 2 and '╌spawn▶' in listed[0] and '─msg▶' in listed[1] and '● root' in listed[1], listed
+	busy = [dict(gev[1], ts=t9 - 20 + i, kind='tool', text=f'Bash: {i}', nid=f'n{i}', src=f'a{i}') for i in range(12)]
+	assert all('│' not in ln for ln in flow_diagram(busy, [('laptop', [])], 60, 20, False, 0)), 'auto list'
+	# the inspector shows the inspected agent's own calls in its spare rows
+	insp = render_graph({**gdata, 'events': gev}, {}, 120, 34, False, sel=1).split('\n')
+	assert any(ln.startswith('recent') for ln in insp) and any('check lock' in ln.split('│')[0] for ln in insp), insp
 	gnarrow = render_graph(gdata, {}, 64, 18, False, sel=1).split('\n')
 	assert len(gnarrow) == 18 and any('LIVE FLOW & COMMS' in ln for ln in gnarrow)
 	VIEW.clear()

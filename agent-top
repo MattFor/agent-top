@@ -59,6 +59,8 @@ MODES = ('tree', 'compact', 'wide', 'graph')
 SPLIT_MODES = ('off', 'stack', 'side')
 FEED_MODES = ('all', 'comms', 'selected')
 FEED_FILTER = ['all']
+# graph agent list: wheel offset, last followed selection, pane width for hit-testing the wheel
+GRAPH = {'top': 0, 'sel': None, 'left_w': 0}
 LEGEND = (
 	'C claude X codex P copilot U cursor G agy V vibe O oc D aider',
 	'⠋ work ● wait · idle  L local  A sub  ↻ resets in',
@@ -2247,11 +2249,16 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None):
 	rank = {h: i for i, (h, _) in enumerate(trees)}
 	lanes = sorted(used, key=lambda k: (rank.get(k[0], len(rank)), order.get(k, len(order))))
 	ts_w, avail = 9, width - 9 - max(16, width // 3)
-	cap = max(1, 1 + (avail - 1) // 4)
+	cap = max(1, 1 + (avail - 1) // 10)
 	if len(lanes) > cap:
 		keep = set(sorted(lanes, key=used.get)[-cap:])
 		lanes = [k for k in lanes if k in keep]
 	lane_w = min(30, max(4, (avail - 1) // max(1, len(lanes) - 1)))
+	stems = {}
+	for k in lanes:
+		hit = re.match(r'[\w.-]{2,16}[:/]', label(k))
+		stems[k] = hit.group(0) if hit else ''
+	shared = {s for s in stems.values() if s and list(stems.values()).count(s) > 1}
 	col = {k: i * lane_w for i, k in enumerate(lanes)}
 	tint = {k: LANE_COLORS[i % len(LANE_COLORS)] if colored else '' for i, k in enumerate(lanes)}
 	for k in lanes:
@@ -2277,7 +2284,8 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None):
 		st = (n or {}).get('state')
 		ind = SPINNER[tick % len(SPINNER)] if st == 'work' else ('●' if tick % 4 < 2 else ' ') if st == 'wait' else '·'
 		last = i == len(lanes) - 1
-		cell = truncate(f'{ind} {label(k)}', max(lane_w - 1, width - visible_len(hdr)) if last else lane_w - 1)
+		name = label(k)[len(stems[k]) :] if stems[k] in shared else label(k)
+		cell = truncate(f'{ind} {name}', max(lane_w - 1, width - visible_len(hdr)) if last else lane_w - 1)
 		cell = f'{b if k == sel else ""}{tint[k] if n else d}{cell}{z}'
 		hdr += cell if last else pad_to(cell, lane_w)
 	# under each lifeline's head: what that agent did in this window and how full its context is
@@ -2477,6 +2485,14 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		meta = (node.get('meta') or '') if VIEW['model'] else ''
 		tm = clock(now - node['since']) if VIEW['clock'] and node.get('since') else ''
 		mst = model_style(meta, state, colored)
+		if dense:
+			branch = '' if is_root else prefix + ('└─' if is_last else '├─')
+			emit_row(node, branch, is_local, letter, ind, sc, lcol, is_sel, label, meta, tm, mst)
+			if not is_collapsed:
+				kid_prefix = '' if is_root else prefix + ('  ' if is_last else '│ ')
+				for i, ch in enumerate(kids):
+					emit_card(ch, host_name, is_local, kid_prefix, i == len(kids) - 1, False)
+			return
 		right_meta = ' '.join(x for x in (f'{mst or d}{meta}{z}' if meta else '', f'{d}{tm}{z}' if tm else '') if x)
 		title_room = max(6, inner_w - visible_len(right_meta) - 5)
 		hdr_left = f'{sc}{ind}{z} {lcol}{letter}{z} {b if is_sel else sc}{truncate(label, title_room)}{z}'
@@ -2529,20 +2545,75 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		for i, ch in enumerate(kids):
 			emit_card(ch, host_name, is_local, cont + '  ', i == len(kids) - 1, False)
 
-	for hname, hdata, is_local in hosts:
-		if len(hosts) > 1:
-			err = hdata.get('_err')
-			banner = f'── {hname} ({err}) ' if err else f'── {hname} ({hdata.get("count", 0)} live) '
-			left_lines.append(d + banner + '─' * max(0, left_w - visible_len(banner)) + z)
-			left_own.append(None)
-		tree = hdata.get('tree') or []
-		if not tree:
-			if not hdata.get('_err'):
-				left_lines.append(d + '  no live sessions' + z)
+	def emit_row(node, branch, is_local, letter, ind, sc, lcol, is_sel, label, meta, tm, mst):
+		io = ''
+		if VIEW['tokens'] and (node.get('tok_in') is not None or node.get('tok_out') is not None):
+			io = f'i{fmt(node.get("tok_in") or 0)} o{fmt(node.get("tok_out") or 0)}'
+		lead = f'{branch}{sc}{ind}{z} {lcol}{letter}{z} '
+		model = f'{mst or d}{meta}{z}' if meta else ''
+		for parts in ((model, io, tm), (model, tm), (tm,)):  # the topic matters more than tokens
+			right = ' '.join(x if x is model else f'{d}{x}{z}' for x in parts if x)
+			if left_w - visible_len(lead) - visible_len(right) >= 18:
+				break
+		act = f'  {d}→ {node["act"]}{z}' if VIEW['activity'] and node.get('act') else ''
+		mid = truncate(
+			f'{b if is_sel else sc}{label}{z}{act}', max(4, left_w - visible_len(lead) - visible_len(right) - 1)
+		)
+		row = lead + mid + ' ' * max(1, left_w - visible_len(lead) - visible_len(mid) - visible_len(right)) + right
+		if is_sel:
+			row = '\033[7m' + row.replace(z, z + '\033[7m') + z if colored else '>' + row[1:]
+		left_lines.append(row)
+		left_own.append(node.get('pid') if is_local else None)
+
+	def build_left():
+		nonlocal inspected, inspected_host, first_node
+		inspected, inspected_host, first_node = None, hosts[0][0], None
+		left_lines.clear()
+		left_own.clear()
+		for hname, hdata, is_local in hosts:
+			if len(hosts) > 1:
+				err = hdata.get('_err')
+				banner = f'── {hname} ({err}) ' if err else f'── {hname} ({hdata.get("count", 0)} live) '
+				left_lines.append(d + banner + '─' * max(0, left_w - visible_len(banner)) + z)
 				left_own.append(None)
-			continue
-		for root in tree:
-			emit_card(root, hname, is_local, '', True, True)
+			tree = hdata.get('tree') or []
+			if not tree:
+				if not hdata.get('_err'):
+					left_lines.append(d + '  no live sessions' + z)
+					left_own.append(None)
+				continue
+			for root in tree:
+				emit_card(root, hname, is_local, '', True, True)
+
+	GRAPH['left_w'] = left_w
+	room0 = max(6, height - 1 - len(foot)) if height else None
+	dense = False
+	build_left()
+	# too many agents for boxed cards (the inspector needs ~10 rows): switch to one row per agent
+	if room0 and len(left_lines) > (room0 - 10 if two_pane else room0 // 2):
+		dense = True
+		build_left()
+
+	def window(lines, own, cap):
+		"""The visible slice of the agent list: follows a new selection, otherwise keeps the wheel's offset."""
+		if len(lines) <= cap:
+			GRAPH['top'] = 0
+			return lines, own
+		top = GRAPH['top']
+		if sel != GRAPH['sel']:
+			at = next((i for i, o in enumerate(own) if o is not None and o == sel), None)
+			if at is not None and not top < at < top + cap - 1:
+				top = at - 1
+			GRAPH['sel'] = sel
+		top = max(0, min(top, len(lines) - cap))
+		GRAPH['top'] = top
+		below = len(lines) - top - cap
+		lines, own = lines[top : top + cap], own[top : top + cap]
+		if top:
+			lines[0], own[0] = f'{d}  ▲ {top} more above · wheel scrolls{z}', None
+		if below > 0:
+			lines[-1], own[-1] = f'{d}  ▼ {below} more below · wheel scrolls{z}', None
+		return lines, own
 
 	if inspected is None and first_node is not None:
 		inspected, inspected_host = first_node
@@ -2608,8 +2679,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 	if two_pane:
 		insp_block = [d + ('─' * left_w) + z, *insp_lines]
 		if room is not None:
-			left_lines = left_lines[: room - len(insp_block)]
-			left_own = left_own[: room - len(insp_block)]
+			left_lines, left_own = window(left_lines, left_own, max(3, room - len(insp_block)))
 		left_lines += insp_block
 		left_own += [None] * len(insp_block)
 		right_lines = [feed_hdr, *flow]
@@ -2631,8 +2701,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		if room is not None and len(left_lines) + 1 + len(right_lines) > room:
 			bot_cap = min(len(right_lines), max(6, room // 2))
 			top_cap = max(4, room - 1 - bot_cap)
-			left_lines = left_lines[:top_cap]
-			left_own = left_own[:top_cap]
+			left_lines, left_own = window(left_lines, left_own, top_cap)
 			right_lines = right_lines[:bot_cap]
 		body = [head, *left_lines, d + ('─' * width) + z, *right_lines]
 		own = [None, *left_own, None, *([None] * len(right_lines))]
@@ -3554,10 +3623,10 @@ def selftest():
 		],
 	}
 	gowners = []
-	gout = render_graph(gdata, {}, 120, 18, False, sel=1, owners=gowners).split('\n')
+	gout = render_graph(gdata, {}, 120, 34, False, sel=1, owners=gowners).split('\n')
 	assert (
-		len(gout) == 18
-		and len(gowners) == 18
+		len(gout) == 34
+		and len(gowners) == 34
 		and all(visible_len(ln) <= 120 for ln in gout)
 		and any('INSPECTOR' in ln for ln in gout)
 		and any('┌' in ln or '┏' in ln for ln in gout)
@@ -3619,6 +3688,17 @@ def selftest():
 	card = render_graph({**gdata, 'tree': [dict(full_root, cwd=str(HOME / 'proj'))]}, {}, 200, 30, False, sel=1)
 	line2 = next(ln for ln in card.split('\n') if 'i420k o154k' in ln)
 	assert all(x in line2 for x in ('~/proj', 'cache 13M', 'ctx 40%', '2 agents 1 busy')), line2
+	# 40 subagents: one row per agent instead of boxes, a scrollable window that marks what is hidden
+	crowd = [dict(deep_tree[0], children=[dict(mid, nid=f's:1:{i}', topic=f'project:p{i}') for i in range(40)])]
+	GRAPH.update(top=0, sel=None)
+	many_own = []
+	many = render_graph({**gdata, 'tree': crowd}, {}, 120, 30, False, sel=None, owners=many_own).split('\n')
+	assert len(many) == 30 and len(many_own) == 30 and not any('┌' in ln for ln in many), many
+	assert any('project:p0' in ln for ln in many) and any('▼' in ln and 'more below' in ln for ln in many), many
+	GRAPH['top'] = 10  # the wheel's offset
+	scrolled = render_graph({**gdata, 'tree': crowd}, {}, 120, 30, False, sel=None).split('\n')
+	assert '▲ 10 more above' in scrolled[1] and 'project:p5 ' in scrolled[2], scrolled[:3]
+	GRAPH.update(top=0, sel=None)
 	gnarrow = render_graph(gdata, {}, 64, 18, False, sel=1).split('\n')
 	assert len(gnarrow) == 18 and any('LIVE FLOW & COMMS' in ln for ln in gnarrow)
 	VIEW.clear()
@@ -3862,8 +3942,11 @@ def main():
 				break  # tty gone; select would spin
 			for raw in re.findall(rb'\x1b\[<[0-9;]*[Mm]|\x1b\[[0-9;]*[A-Za-z~]|\x1bO.|.', keys, re.DOTALL):
 				k = raw
-				if mouse := re.fullmatch(rb'\x1b\[<(\d+);\d+;(\d+)M', raw):
-					button, line = int(mouse[1]), int(mouse[2]) - 1
+				if mouse := re.fullmatch(rb'\x1b\[<(\d+);(\d+);(\d+)M', raw):
+					button, col, line = int(mouse[1]), int(mouse[2]) - 1, int(mouse[3]) - 1
+					if button in (64, 65) and VIEW['mode'] == 'graph' and col < GRAPH['left_w']:
+						GRAPH['top'] = max(0, GRAPH['top'] + (-3 if button == 64 else 3))
+						continue
 					if button in (64, 65):
 						k = up[0] if button == 64 else down[0]
 					elif button == 0 and line < len(owners) and owners[line]:

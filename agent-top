@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
 import contextlib
-import os
-import sys
-import time
-import json
-import re
+import datetime
 import glob
+import json
+import os
+import re
+import select
 import shlex
 import signal
-import select
+import socket
+import sqlite3
+import subprocess
+import sys
 import termios
+import textwrap
+import threading
+import time
 import tty
 import unicodedata
-import urllib.request
 import urllib.error
-import sqlite3
-import datetime
-import subprocess
-import threading
+import urllib.request
 from pathlib import Path
 
 HOME = Path.home()
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or HOME / '.config') / 'agent-top' / 'config.json'
+HOST = socket.gethostname().split('.')[0] or 'local'
 CACHE = {}
 TOUCHED = set()
 HZ = os.sysconf('SC_CLK_TCK')
@@ -29,19 +32,94 @@ BTIME = int(Path('/proc/stat').read_text().split('btime ')[1].split()[0])
 CPU_PREV = {}
 SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 RESET = '\033[0m'
-COLORS = {'C': '\033[33m', 'X': '\033[36m', 'P': '\033[35m', 'U': '\033[34m', 'L': '\033[32m', 'A': '\033[37m'}
+COLORS = {
+	'C': '\033[33m',
+	'X': '\033[36m',
+	'P': '\033[35m',
+	'U': '\033[34m',
+	'G': '\033[96m',
+	'V': '\033[93m',
+	'O': '\033[92m',
+	'D': '\033[95m',
+	'L': '\033[32m',
+	'A': '\033[37m',
+	'?': '\033[37m',
+}
 LIMITS = {}
 LIVE = set()
 SHOW_LIMITS = threading.Event()
+SHOW_SPLIT = threading.Event()
+REMOTES = []
+REMOTE_DATA = {}
+REMOTE_LOCK = threading.Lock()
+COLLAPSED = set()
 NOTE = ['', 0]
+MODES = ('tree', 'compact', 'wide', 'graph')
+SPLIT_MODES = ('off', 'stack', 'side')
+FEED_MODES = ('all', 'comms', 'selected')
+FEED_FILTER = ['all']
 LEGEND = (
-	'C claude X codex P copilot U cursor L local A subagent ? other',
-	'⠋ working ● needs you · idle  ↻ resets in',
-	'↑↓/click select  ⏎/click again jump  esc/q quit',
-	't topic  m model  c clock  a activity  i tokens  s limits',
+	'C claude X codex P copilot U cursor G agy V vibe O oc D aider',
+	'⠋ work ● wait · idle  L local  A sub  ↻ resets in',
+	'↑↓/click select  ⏎/click jump  x collapse  esc/q quit',
+	'v view  g graph  f active  d split  tab feed  t m c a i s ?',
 )
-VIEW = {'topic': True, 'model': True, 'clock': True, 'activity': True, 'tokens': True, 'limits': False, 'help': False}
-KEYS = {b't': 'topic', b'm': 'model', b'c': 'clock', b'a': 'activity', b'i': 'tokens', b's': 'limits', b'?': 'help'}
+VIEW = {
+	'topic': True,
+	'model': True,
+	'clock': True,
+	'activity': True,
+	'tokens': True,
+	'limits': False,
+	'help': False,
+	'mode': 'tree',
+	'active_only': False,
+	'split': 'off',
+}
+BOOL_KEYS = {
+	b't': 'topic',
+	b'm': 'model',
+	b'c': 'clock',
+	b'a': 'activity',
+	b'i': 'tokens',
+	b's': 'limits',
+	b'?': 'help',
+	b'f': 'active_only',
+}
+# Executable or script basenames recognised across popular CLI coding agents and local model servers.
+AGENT_NAMES = {
+	'copilot': 'P',
+	'cursor-agent': 'U',
+	'agy': 'G',
+	'antigravity': 'G',
+	'gemini': 'G',
+	'vibe': 'V',
+	'vibe-rs': 'V',
+	'mistral': 'V',
+	'mistral-vibe': 'V',
+	'opencode': 'O',
+	'aider': 'D',
+	'goose': '?',
+	'crush': '?',
+	'amp': '?',
+	'cline': '?',
+	'roo': '?',
+	'kimi': '?',
+	'kiro-cli': '?',
+	'qwen': '?',
+	'interpreter': '?',
+	'droid': '?',
+	'junie': '?',
+	'auggie': '?',
+	'plandex': '?',
+	'mentat': '?',
+	'llama-server': 'L',
+	'llama-cli': 'L',
+	'vllm': 'L',
+	'mlx_lm': 'L',
+	'tabby': 'L',
+}
+DAEMON_MODELS = {'ollama-runner', 'llama-server', 'vllm', 'mlx_lm', 'tabby'}
 
 
 def state_for_claude(status, transcript_mtime=None, now=None, waiting=None):
@@ -57,7 +135,7 @@ def state_for_claude(status, transcript_mtime=None, now=None, waiting=None):
 
 
 def cpu_ticks(pid, table=None):
-	"""Return process plus descendant CPU ticks and descendants from a proc stat mapping."""
+	"""Return process plus descendant CPU ticks from a proc stat mapping."""
 	table = table if table is not None else read_proc_table()
 	kids = {}
 	for p, info in table.items():
@@ -152,6 +230,12 @@ def truncate(s, width):
 	return out
 
 
+def pad_to(s, width):
+	t = truncate(s, width)
+	gap = width - visible_len(t)
+	return t + (' ' * gap if gap > 0 else '')
+
+
 def slug(s):
 	return re.sub(r'[^A-Za-z0-9]', '-', str(s))
 
@@ -204,25 +288,88 @@ def oneline(s, cap=50):
 	return s if len(s) <= cap else s[: cap - 1].rstrip() + '…'
 
 
-def block_brief(b):
+def block_brief(b, cap=50):
 	"""The tool call an assistant content block makes; None otherwise (the spinner already says thinking)."""
 	t = b.get('type')
 	if t in ('tool_use', 'server_tool_use'):
 		i = b.get('input') if isinstance(b.get('input'), dict) else {}
+
+		def clean_path(val):
+			return os.path.basename(str(val).strip('"').strip("'"))
+
 		arg = (
 			i.get('description')
-			or (os.path.basename(i['file_path']) if i.get('file_path') else '')
+			or i.get('toolSummary')
+			or (clean_path(i['file_path']) if i.get('file_path') else '')
+			or (clean_path(i['Path']) if i.get('Path') else '')
 			or i.get('pattern')
 			or i.get('url')
 			or i.get('query')
 			or i.get('skill')
 			or i.get('command')
+			or i.get('CommandLine')
 			or i.get('prompt')
 			or ''
 		)
+		if isinstance(arg, str) and len(arg) >= 2 and arg[0] == '"' and (arg[-1] == '"' or '…' in arg):
+			arg = arg.strip('"')
 		name = str(b.get('name') or 'tool').split('__')[-1]
-		return oneline(f'{name}: {arg}' if arg else name)
+		return oneline(f'{name}: {arg}' if arg else name, cap)
 	return None
+
+
+SPAWN_TOOLS = {'agent', 'task', 'spawn_agent', 'invoke_subagent', 'swarm', 'run_workflow', 'subagent'}
+MSG_TOOLS = {'sendmessage', 'send_message', 'send_input', 'send_mail', 'post_message'}
+WAIT_TOOLS = {'wait', 'wait_agent', 'manage_subagents', 'taskstop', 'close_agent'}
+MAX_EVENTS = 100
+EVENT_TEXT = 160
+
+
+def classify_tool_event(name, args, ts=None):
+	"""Classify a provider tool call into a uniform flow event (spawn / msg / wait / tool)."""
+	if isinstance(args, str):
+		try:
+			parsed = json.loads(args)
+			if isinstance(parsed, dict):
+				args = parsed
+		except Exception:
+			pass
+	i = args if isinstance(args, dict) else {}
+	short = str(name or 'tool').split('__')[-1]
+	low = short.lower()
+	ts_val = float(ts) if ts is not None else 0.0
+	if low in SPAWN_TOOLS:
+		dst = (
+			i.get('Role')
+			or i.get('subagent_type')
+			or i.get('agent_type')
+			or i.get('TypeName')
+			or i.get('name')
+			or i.get('nickname')
+			or short
+		)
+		txt = i.get('description') or i.get('Prompt') or i.get('prompt') or i.get('brief') or i.get('Description') or ''
+		return {'ts': ts_val, 'kind': 'spawn', 'dst': oneline(dst, 24), 'text': oneline(txt, EVENT_TEXT)}
+	if low in MSG_TOOLS:
+		dst = i.get('to') or i.get('recipient') or i.get('Recipient') or i.get('target') or i.get('id') or 'peer'
+		txt = i.get('summary') or i.get('message') or i.get('Message') or i.get('input') or i.get('content') or ''
+		return {'ts': ts_val, 'kind': 'msg', 'dst': oneline(dst, 24), 'text': oneline(txt, EVENT_TEXT)}
+	if low in WAIT_TOOLS:
+		dst = i.get('id') or i.get('task_id') or i.get('Action') or i.get('action') or ''
+		return {'ts': ts_val, 'kind': 'wait', 'dst': oneline(dst, 24), 'text': oneline(short, 40)}
+	brief = block_brief({'type': 'tool_use', 'name': name, 'input': i}, EVENT_TEXT)
+	if not brief:
+		raw_arg = next((x for x in str(args or '').splitlines() if x.strip()), '')
+		brief = oneline(f'{short}: {raw_arg}' if raw_arg else short, EVENT_TEXT)
+	return {'ts': ts_val, 'kind': 'tool', 'dst': '', 'text': brief}
+
+
+def push_event(buf, ev):
+	if not ev:
+		return
+	buf.append(ev)
+	if len(buf) > MAX_EVENTS:
+		del buf[: len(buf) - MAX_EVENTS]
 
 
 def token_sum(path):
@@ -243,6 +390,7 @@ def token_sum(path):
 				'custom': None,
 				'prompt': None,
 				'doing': None,
+				'events': [],
 			}
 		with open(p, 'rb') as f:
 			f.seek(st['size'])
@@ -250,12 +398,14 @@ def token_sum(path):
 		lines = (st['partial'] + chunk).split(b'\n')
 		# size from what was read, not a stat taken before it: a write in between would re-read and mangle the tail
 		st = dict(st, size=st['size'] + len(chunk), partial=lines.pop())
+		events = list(st['events'])
 		for line in lines:
 			try:
 				d = json.loads(line)
 				kind = d.get('type')
-				if st['start'] is None and d.get('timestamp'):
-					st['start'] = iso_epoch(d['timestamp'])
+				ts = iso_epoch(d.get('timestamp'))
+				if st['start'] is None and ts:
+					st['start'] = ts
 				if kind == 'ai-title':
 					st['ai'] = d.get('aiTitle') or st['ai']
 				elif kind == 'custom-title':
@@ -292,10 +442,14 @@ def token_sum(path):
 					st['ids'][mid] = vals
 				st['latest'] = vals
 				blocks = [b for b in m.get('content') or () if isinstance(b, dict)]
+				for b in blocks:
+					if b.get('type') in ('tool_use', 'server_tool_use'):
+						push_event(events, classify_tool_event(b.get('name'), b.get('input'), ts))
 				if blocks:
 					st['doing'] = block_brief(blocks[-1])
 			except Exception:
 				pass
+		st['events'] = events
 		CACHE[p] = st
 		vals = list(st['ids'].values())
 		latest = st['latest'] or {}
@@ -311,7 +465,162 @@ def token_sum(path):
 			'title': st['custom'] or st['ai'],
 			'prompt': st['prompt'],
 			'doing': st['doing'],
+			'events': list(events),
 		}
+	except (OSError, ValueError):
+		return {}
+
+
+UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.IGNORECASE)
+
+
+def agy_tokens(path):
+	"""Incremental reader for Antigravity CLI transcript.jsonl (also tracks spawned subagent conversation IDs)."""
+	key = 'agy:' + str(path)
+	TOUCHED.add(key)
+	try:
+		st = CACHE.get(key)
+		if not st or os.path.getsize(path) < st['size']:
+			st = {
+				'size': 0,
+				'partial': b'',
+				'in': 0,
+				'cache': 0,
+				'out': 0,
+				'ctx': None,
+				'model': None,
+				'prompt': None,
+				'doing': None,
+				'start': None,
+				'children': {},
+				'pending_role': None,
+				'busy': False,
+				'events': [],
+			}
+		with open(path, 'rb') as f:
+			f.seek(st['size'])
+			chunk = f.read()
+		lines = (st['partial'] + chunk).split(b'\n')
+		st = dict(st, size=st['size'] + len(chunk), partial=lines.pop())
+		children = dict(st['children'])
+		events = list(st['events'])
+		p_parts = Path(path).parts
+		self_cid = p_parts[-4] if len(p_parts) >= 4 else ''
+		for raw in lines:
+			try:
+				d = json.loads(raw)
+				kind = d.get('type')
+				status = d.get('status')
+				ts = iso_epoch(d.get('created_at'))
+				if st['start'] is None and ts:
+					st['start'] = ts
+				if kind == 'USER_INPUT':
+					txt = re.sub(r'</?USER_REQUEST>\s*', '', str(d.get('content') or '')).strip()
+					if txt and not st['prompt']:
+						st['prompt'] = txt
+					st['doing'] = None
+					st['busy'] = True
+				elif kind == 'PLANNER_RESPONSE':
+					in_t = int(d.get('input_tokens') or 0)
+					cache_t = int(d.get('cache_read_tokens') or 0)
+					out_t = int(d.get('output_tokens') or 0)
+					st['in'] += in_t
+					st['cache'] += cache_t
+					st['out'] += out_t
+					if in_t or cache_t:
+						st['ctx'] = in_t + cache_t
+					st['model'] = d.get('model') or st['model']
+					tcs = d.get('tool_calls') or []
+					st['pending_role'] = None
+					for tc in tcs:
+						if isinstance(tc, dict):
+							push_event(events, classify_tool_event(tc.get('name'), tc.get('args'), ts))
+							if tc.get('name') in ('invoke_subagent', 'swarm', 'run_workflow'):
+								args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
+								st['pending_role'] = (
+									args.get('Role') or args.get('TypeName') or args.get('name') or tc.get('name')
+								)
+					if tcs and isinstance(tcs[-1], dict):
+						tc = tcs[-1]
+						st['doing'] = block_brief({'type': 'tool_use', 'name': tc.get('name'), 'input': tc.get('args')})
+						st['busy'] = True
+					elif status == 'RUNNING':
+						st['busy'] = True
+					elif d.get('content') or status == 'DONE':
+						st['doing'] = None
+						st['busy'] = False
+				elif kind == 'GENERIC':
+					st['busy'] = True
+					if st.get('pending_role'):
+						content = str(d.get('content') or '')
+						if any(tok in content for tok in ('conversationId', 'conversation_id', 'conversation://')):
+							for cid in UUID_RE.findall(content):
+								if cid != self_cid:
+									children.setdefault(cid, st['pending_role'])
+							st['pending_role'] = None
+			except Exception:
+				pass
+		st['children'] = children
+		st['events'] = events
+		CACHE[key] = st
+		return {
+			'in': st['in'],
+			'cache': st['cache'],
+			'out': st['out'],
+			'ctx': st['ctx'],
+			'model': st['model'],
+			'prompt': st['prompt'],
+			'doing': st['doing'],
+			'start': st['start'],
+			'busy': st['busy'],
+			'children': dict(children),
+			'events': list(events),
+		}
+	except (OSError, ValueError):
+		return {}
+
+
+def cursor_tokens(path):
+	"""Incremental reader for Cursor Agent transcript jsonl (prompt + current tool)."""
+	key = 'cursor:' + str(path)
+	TOUCHED.add(key)
+	try:
+		st = CACHE.get(key)
+		if not st or os.path.getsize(path) < st['size']:
+			st = {'size': 0, 'partial': b'', 'prompt': None, 'doing': None, 'events': []}
+		with open(path, 'rb') as f:
+			f.seek(st['size'])
+			chunk = f.read()
+		lines = (st['partial'] + chunk).split(b'\n')
+		st = dict(st, size=st['size'] + len(chunk), partial=lines.pop())
+		events = list(st['events'])
+		for raw in lines:
+			try:
+				d = json.loads(raw)
+				role = d.get('role')
+				blocks = (d.get('message') or {}).get('content') or []
+				if isinstance(blocks, str):
+					blocks = [{'type': 'text', 'text': blocks}]
+				if role == 'user':
+					for b in blocks:
+						if isinstance(b, dict) and b.get('type') == 'text' and not st['prompt']:
+							txt = re.sub(r'<timestamp>.*?</timestamp>\s*', '', b.get('text') or '', flags=re.DOTALL)
+							txt = re.sub(r'</?user_query>\s*', '', txt).strip()
+							if txt:
+								st['prompt'] = txt
+					st['doing'] = None
+				elif role == 'assistant':
+					dblocks = [b for b in blocks if isinstance(b, dict)]
+					for b in dblocks:
+						if b.get('type') in ('tool_use', 'server_tool_use'):
+							push_event(events, classify_tool_event(b.get('name'), b.get('input')))
+					if dblocks:
+						st['doing'] = block_brief(dblocks[-1])
+			except Exception:
+				pass
+		st['events'] = events
+		CACHE[key] = st
+		return {'prompt': st['prompt'], 'doing': st['doing'], 'events': list(events)}
 	except (OSError, ValueError):
 		return {}
 
@@ -331,18 +640,21 @@ def rollout_tokens(path):
 				'limits': None,
 				'last': None,
 				'doing': None,
+				'events': [],
 			}
 		with open(path, 'rb') as f:
 			f.seek(st['size'])
 			chunk = f.read()
 		lines = (st['partial'] + chunk).split(b'\n')
 		st = dict(st, size=st['size'] + len(chunk), partial=lines.pop())
+		events = list(st['events'])
 		for raw in lines:
 			try:
 				d = json.loads(raw)
 				p = d.get('payload') or {}
 				kind = d.get('type')
 				pt = p.get('type')
+				ts = iso_epoch(d.get('timestamp'))
 				if kind == 'session_meta':
 					st['meta'] = p
 				if kind == 'turn_context':
@@ -353,20 +665,21 @@ def rollout_tokens(path):
 					st['limits'] = p.get('rate_limits') or st['limits']
 				if kind == 'response_item':
 					if pt in ('custom_tool_call', 'function_call'):
-						arg = next(
-							(x for x in str(p.get('input') or p.get('arguments') or '').splitlines() if x.strip()), ''
-						)
+						raw_in = p.get('input') or p.get('arguments') or ''
+						arg = next((x for x in str(raw_in).splitlines() if x.strip()), '')
 						st['doing'] = oneline(f"{p.get('name') or 'tool'}: {arg}" if arg else p.get('name') or 'tool')
-					elif pt in ('reasoning', 'message') or pt.endswith('_output'):
+						push_event(events, classify_tool_event(p.get('name'), raw_in, ts))
+					elif pt in ('reasoning', 'message') or (pt and pt.endswith('_output')):
 						st['doing'] = None
 			except Exception:
 				pass
+		st['events'] = events
 		CACHE[key] = st
 	except OSError:
-		st = {'meta': {}, 'model': None, 'effort': None, 'limits': None, 'last': None, 'doing': None}
+		st = {'meta': {}, 'model': None, 'effort': None, 'limits': None, 'last': None, 'doing': None, 'events': []}
 	last = st['last']
 	if not last:
-		return st['meta'], {}, st['model'], st['effort'], st['limits'], st['doing']
+		return st['meta'], {'events': list(st['events'])}, st['model'], st['effort'], st['limits'], st['doing']
 	usage = last.get('total_token_usage') or {}
 	return (
 		st['meta'],
@@ -376,6 +689,7 @@ def rollout_tokens(path):
 			'out': int(usage.get('output_tokens', 0)),
 			'ctx': (last.get('last_token_usage') or {}).get('input_tokens'),
 			'window': last.get('model_context_window'),
+			'events': list(st['events']),
 		},
 		st['model'],
 		st['effort'],
@@ -387,7 +701,7 @@ def rollout_tokens(path):
 def codex_titles():
 	titles = {}
 	try:
-		text = (HOME / '.codex/session_index.jsonl').read_text()
+		text = (Path(os.environ.get('CODEX_HOME') or HOME / '.codex') / 'session_index.jsonl').read_text()
 	except OSError:
 		return titles
 	for line in text.splitlines():
@@ -456,9 +770,10 @@ def copilot_limits(u):
 
 def claude_fetch():
 	token = None
+	base = Path(os.environ.get('CLAUDE_CONFIG_DIR') or HOME / '.claude')
 	for name in ('.credentials.json', '.credentials'):
 		try:
-			token = json.loads((HOME / '.claude' / name).read_text())['claudeAiOauth']['accessToken']
+			token = json.loads((base / name).read_text())['claudeAiOauth']['accessToken']
 			break
 		except Exception:
 			pass
@@ -521,10 +836,16 @@ def limit_row(letter, items, extras, colored, now):
 	return (COLORS.get(letter, '') + letter + RESET if colored else letter) + ' ' + '  '.join(parts + extras)
 
 
-def claude_subagents(project_dir, session_id):
-	running = []
-	root = Path(project_dir) / str(session_id) / 'subagents'
-	for transcript in root.rglob('agent-*.jsonl'):  # rglob: workflow agents live in subagents/workflows/<id>/
+def dir_subagents(root, reader=token_sum):
+	"""Discover running subagents in any provider's nested subagents/ directory tree."""
+	root = Path(root)
+	if not root.is_dir():
+		return []
+	nodes = {}
+	order = []
+	for transcript in sorted(root.rglob('*.jsonl')):
+		if transcript.name == 'transcript_full.jsonl':
+			continue
 		try:
 			mt = os.path.getmtime(transcript)
 		except OSError:
@@ -541,17 +862,205 @@ def claude_subagents(project_dir, session_id):
 		# foreground subagents often omit `finished`; don't let them linger idle for 10 minutes
 		if 'finished' not in meta and age >= 90:
 			continue
-		tok = token_sum(transcript)
-		running.append(
+		tok = reader(transcript)
+		stem = transcript.stem
+		aid = str(meta.get('agentId') or meta.get('id') or stem.removeprefix('agent-'))
+		parent_ref = (
+			meta.get('parentAgentId')
+			or meta.get('parentId')
+			or meta.get('parent_agent_id')
+			or meta.get('parentSessionId')
+		)
+		# Infer parent from nested directory layout (.../<parent>/subagents/<child>.jsonl) when meta omits it.
+		if not parent_ref:
+			rel = transcript.relative_to(root).parts
+			for part in reversed(rel[:-1]):
+				if part == 'subagents':
+					continue
+				if part.startswith('agent-'):
+					parent_ref = part.removeprefix('agent-')
+					break
+				if part in nodes:
+					parent_ref = part
+					break
+		node = {
+			'id': aid,
+			'parent_ref': str(parent_ref).removeprefix('agent-') if parent_ref else None,
+			'type': meta.get('agentType') or meta.get('role') or meta.get('type') or 'sub',
+			'description': meta.get('description') or meta.get('task') or tok.get('prompt') or '',
+			'since': tok.get('start') or mt,
+			'tok': tok,
+			'state': 'work' if age < 20 else 'idle',
+			'children': [],
+		}
+		nodes[aid] = node
+		order.append(node)
+	roots = []
+	for node in order:
+		pref = node['parent_ref']
+		if pref and pref in nodes and pref != node['id']:
+			nodes[pref]['children'].append(node)
+		else:
+			roots.append(node)
+	return roots
+
+
+def codex_subagent_index(sessions_dir=None, skip_paths=()):
+	"""Build a parent_thread_id -> [subagent] index from recent Codex rollout transcripts."""
+	base = Path(sessions_dir) if sessions_dir else (Path(os.environ.get('CODEX_HOME') or HOME / '.codex') / 'sessions')
+	if not base.is_dir():
+		return {}
+	now = time.time()
+	skip = {str(p) for p in skip_paths if p}
+	# Check today and yesterday's YYYY/MM/DD dirs when using standard layout, else rglob (e.g. tests).
+	today = datetime.date.today()
+	dated = [
+		base / f'{d.year:04d}' / f'{d.month:02d}' / f'{d.day:02d}' for d in (today, today - datetime.timedelta(days=1))
+	]
+	dirs = [d for d in dated if d.is_dir()]
+	files = [p for d in dirs for p in d.glob('rollout-*.jsonl')] if dirs else list(base.rglob('rollout-*.jsonl'))
+	by_parent = {}
+	for path in sorted(files):
+		if str(path) in skip:
+			continue
+		try:
+			mt = os.path.getmtime(path)
+		except OSError:
+			continue
+		age = now - mt
+		if age >= 600:
+			continue
+		meta, tok, model, effort, _lim, doing = rollout_tokens(path)
+		src = meta.get('source')
+		ts = (
+			src.get('subagent', {}).get('thread_spawn')
+			if isinstance(src, dict) and isinstance(src.get('subagent'), dict)
+			else {}
+		)
+		parent_id = (
+			(ts.get('parent_thread_id') if isinstance(ts, dict) else None)
+			or meta.get('parent_thread_id')
+			or meta.get('parent_session_id')
+		)
+		if not parent_id:
+			continue
+		if age >= 90 and not doing:
+			continue
+		sid = str(meta.get('id') or path.stem)
+		role = (ts.get('agent_nickname') or ts.get('agent_role')) if isinstance(ts, dict) else None
+		tdict = dict(tok, model=model, effort=effort, doing=doing)
+		node = {
+			'id': sid,
+			'type': role or 'sub',
+			'description': oneline(os.path.basename(meta['cwd']) if meta.get('cwd') else '', 36),
+			'since': iso_epoch(meta.get('timestamp')) or mt,
+			'tok': tdict,
+			'state': 'work' if age < 20 else 'idle',
+			'children': [],
+		}
+		by_parent.setdefault(str(parent_id), []).append(node)
+	return by_parent
+
+
+def codex_subagents(session_id, index, seen=None):
+	"""Recursively expand Codex thread-spawned subagents to arbitrary depth."""
+	if not session_id or not index:
+		return []
+	seen = set() if seen is None else seen
+	out = []
+	for node in index.get(str(session_id), ()):
+		nid = node['id']
+		if nid in seen:
+			continue
+		seen.add(nid)
+		copy = dict(node)
+		copy['children'] = codex_subagents(nid, index, seen)
+		out.append(copy)
+	return out
+
+
+def agy_subagents(session_id, brain_dir=None, seen=None):
+	"""Recursively discover Antigravity/Gemini subagents, swarms, and workflow conversations."""
+	if not session_id:
+		return []
+	root = Path(brain_dir) if brain_dir else (HOME / '.gemini/antigravity-cli/brain')
+	parent_log = root / str(session_id) / '.system_generated/logs/transcript.jsonl'
+	if not parent_log.is_file():
+		return []
+	seen = {str(session_id)} if seen is None else seen
+	parent_tok = agy_tokens(parent_log)
+	child_refs = dict(parent_tok.get('children') or {})
+	# Also pick up subagent senders recorded in .system_generated/messages/*.json
+	msg_dir = root / str(session_id) / '.system_generated/messages'
+	if msg_dir.is_dir():
+		for mf in msg_dir.glob('*.json'):
+			if mf.name == 'read.json':
+				continue
+			try:
+				md = json.loads(mf.read_text())
+				sender = str(md.get('sender') or '')
+				if UUID_RE.fullmatch(sender) and sender != str(session_id):
+					child_refs.setdefault(sender, 'sub')
+			except Exception:
+				pass
+	now = time.time()
+	out = []
+	for cid, role in child_refs.items():
+		if cid in seen:
+			continue
+		clog = root / cid / '.system_generated/logs/transcript.jsonl'
+		if not clog.is_file():
+			continue
+		try:
+			mt = os.path.getmtime(clog)
+		except OSError:
+			continue
+		age = now - mt
+		if age >= 90:
+			continue
+		seen.add(cid)
+		ctok = agy_tokens(clog)
+		out.append(
 			{
-				'type': meta.get('agentType') or '?',
-				'description': meta.get('description') or '',
-				'since': tok.get('start') or mt,
-				'tok': tok,
+				'id': cid,
+				'type': str(role or 'sub'),
+				'description': ctok.get('prompt') or '',
+				'since': ctok.get('start') or mt,
+				'tok': ctok,
 				'state': 'work' if age < 20 else 'idle',
+				'children': agy_subagents(cid, root, seen),
 			}
 		)
-	return running
+	return out
+
+
+def discover_subagents(agent, ctx=None):
+	"""Generic provider-agnostic subagent discovery: directory trees + thread/conversation graphs."""
+	ctx = ctx or {}
+	out = []
+	seen_ids = set()
+
+	def add(items):
+		for item in items:
+			if item['id'] not in seen_ids:
+				seen_ids.add(item['id'])
+				out.append(item)
+
+	# 1. Generic <session_dir>/subagents/**/*.jsonl layout (Claude, Cursor, Copilot, etc.)
+	sdir = agent.get('session_dir')
+	if sdir:
+		reader = cursor_tokens if agent.get('letter') == 'U' else token_sum
+		add(dir_subagents(Path(sdir) / 'subagents', reader=reader))
+	# 2. Thread-graph subagents (Codex rollout parent_thread_id)
+	if agent.get('letter') == 'X' and agent.get('session_id'):
+		add(codex_subagents(agent['session_id'], ctx.get('codex_subs')))
+	# 3. Conversation-graph subagents (Antigravity / Gemini child brains)
+	if agent.get('letter') == 'G' and agent.get('session_id'):
+		add(agy_subagents(agent['session_id'], agent.get('brain_dir')))
+	# 4. Unified session-index subagents (Mistral Vibe parentSessionId graph)
+	if agent.get('letter') == 'V' and agent.get('session_id'):
+		add(codex_subagents(agent['session_id'], ctx.get('vibe_subs')))
+	return out
 
 
 def procargs(pid):
@@ -570,7 +1079,8 @@ def proc_cwd(pid):
 
 def live_claude(table):
 	out = []
-	root = HOME / '.claude/sessions'
+	base = Path(os.environ.get('CLAUDE_CONFIG_DIR') or HOME / '.claude')
+	root = base / 'sessions'
 	try:
 		files = root.glob('*.json')
 	except OSError:
@@ -584,9 +1094,9 @@ def live_claude(table):
 				continue
 			sid = d.get('sessionId', '')
 			cwd = d.get('cwd', '')
-			candidates = [HOME / '.claude/projects' / slug(cwd) / (sid + '.jsonl')]
+			candidates = [base / 'projects' / slug(cwd) / (sid + '.jsonl')]
 			if not candidates[0].exists():
-				candidates = glob.glob(str(HOME / '.claude/projects/*' / (sid + '.jsonl')))
+				candidates = glob.glob(str(base / 'projects/*' / (sid + '.jsonl')))
 			tok = token_sum(candidates[0]) if candidates else {}
 			try:
 				mt = os.path.getmtime(candidates[0]) if candidates else None
@@ -607,6 +1117,7 @@ def live_claude(table):
 					'state': state_for_claude(status, mt, waiting=d.get('waitingFor')),
 					'tok': tok,
 					'project_dir': str(Path(candidates[0]).parent) if candidates else '',
+					'session_dir': str(Path(candidates[0]).parent / sid) if candidates and sid else '',
 					'session_id': sid,
 					'cwd': cwd,
 					'waiting': d.get('waitingFor'),
@@ -620,7 +1131,7 @@ def live_claude(table):
 def live_codex(table):
 	out = []
 	titles = None
-	base = str(HOME / '.codex/sessions')
+	base = str(Path(os.environ.get('CODEX_HOME') or HOME / '.codex') / 'sessions')
 	for pid, pi in table.items():
 		if pi['exe'] != 'codex':
 			continue
@@ -665,43 +1176,48 @@ def live_codex(table):
 				'mt': mt,
 				'cwd': cwd,
 				'title': titles.get(sid),
+				'session_id': sid,
+				'rollout': rollout,
 			}
 		)
 	return out
 
 
+def extract_model_arg(args):
+	for i, a in enumerate(args):
+		if a in ('-m', '--model') and i + 1 < len(args):
+			return args[i + 1]
+		if a.startswith('--model='):
+			return a.split('=', 1)[1]
+	return ''
+
+
 def live_misc(table, skip_pids=()):
 	out = []
-	names = {
-		'copilot': 'P',
-		'cursor-agent': 'U',
-		'gemini': '?',
-		'opencode': '?',
-		'aider': '?',
-		'interpreter': '?',
-		'crush': '?',
-		'goose': '?',
-		'vibe': '?',
-		'mistral': '?',
-		'llama-server': 'L',
-		'llama-cli': 'L',
-	}
+	self_pid = os.getpid()
 	for pid, pi in table.items():
-		if pid in skip_pids:
+		if pid in skip_pids or pid == self_pid:
 			continue
 		args = procargs(pid)
-		cand = [pi['exe']] + [os.path.basename(a) for a in args[:2]]
-		match = next((x for x in cand if x in names), None)
+		if not args:
+			continue
+		cand = [pi['exe']] + [os.path.basename(a) for a in args[:3]]
+		# Never match helper/daemon sub-binaries (e.g. vibe-app-server, agent-top itself)
+		if any(x == 'agent-top' for x in cand):
+			continue
+		match = next((x for x in cand if x in AGENT_NAMES), None)
 		# cursor's launcher execs node with argv[0] = the name it was called by (`agent` from ai cursor and the cursor shim)
-		if match is None and any(re.search(r'/cursor-agent/versions/[^/]+/index\.js$', a) for a in args[1:3]):
+		if match is None and any(re.search(r'/cursor-agent/versions/[^/]+/index\.js$', a) for a in args[1:4]):
 			match = 'cursor-agent'
-		# headless `claude -p` workers without a session file
 		model = ''
+		# headless `claude -p` workers without a session file
 		if match is None and 'claude' in cand and any(a in ('-p', '--print') for a in args[1:]):
 			match = 'claude'
-			for i, a in enumerate(args):
-				if a == '--model' and i + 1 < len(args):
-					model = args[i + 1]
+			model = extract_model_arg(args)
+		# headless `codex exec` before/without an open rollout fd
+		if match is None and 'codex' in cand and any(a in ('exec', 'e', 'review') for a in args[1:3]):
+			match = 'codex'
+			model = extract_model_arg(args)
 		if match is None and len(args) > 1 and os.path.basename(args[0]) == 'ollama' and args[1] == 'run':
 			match = 'ollama'
 			model = args[2] if len(args) > 2 else ''
@@ -709,39 +1225,60 @@ def live_misc(table, skip_pids=()):
 			match = 'ollama-runner'
 		if match is None:
 			continue
-		if match in ('llama-server', 'llama-cli'):
-			for i, a in enumerate(args):
-				if a in ('-m', '--model') and i + 1 < len(args):
-					model = re.sub(r'\.gguf$', '', os.path.basename(args[i + 1]))
+		if not model and match in ('llama-server', 'llama-cli', 'vllm', 'aider', 'opencode', 'vibe', 'gemini', 'agy'):
+			m = extract_model_arg(args)
+			if m:
+				model = re.sub(r'\.gguf$', '', os.path.basename(m)) if match in ('llama-server', 'llama-cli') else m
 		if match == 'llama-server' and table.get(pi['ppid'], {}).get('comm') == 'ollama':
 			match = 'ollama-runner'
-		letter = 'C' if match == 'claude' else 'L' if match == 'ollama-runner' else names.get(match, 'L')
+		letter = (
+			'C'
+			if match == 'claude'
+			else 'X'
+			if match == 'codex'
+			else 'L'
+			if match in ('ollama', 'ollama-runner')
+			else AGENT_NAMES.get(match, '?')
+		)
 		cwd = proc_cwd(pid)
 		out.append(
 			{
 				'pid': pid,
 				'ppid': pi['ppid'],
 				'letter': letter,
-				'name': (os.path.basename(cwd) or 'claude')
-				if match == 'claude'
+				'match': match,
+				'name': (os.path.basename(cwd) or match)
+				if match not in ('ollama', 'ollama-runner', 'llama-server', 'llama-cli')
 				else (model or os.path.basename(cwd) or match),
 				'model': model or match,
 				'since': pi['since'],
 				'status': '',
-				'state': 'work' if match == 'claude' else 'idle',
+				'state': 'work' if match in ('claude', 'codex') else 'idle',
 				'tok': {},
-				'misc': match != 'claude',
+				'misc': match not in ('claude', 'codex'),
 				'tty': pi['tty'],
 				'cwd': cwd,
 				'ollama_runner': match == 'ollama-runner',
+				'daemon_model': match in DAEMON_MODELS,
 			}
 		)
-	return out
+	# Drop thin wrapper processes when their direct child is the exact same agent (e.g. node -> codex / bash -> agent).
+	by_ppid = {}
+	for item in out:
+		by_ppid.setdefault(item['ppid'], []).append(item)
+	return [
+		item
+		for item in out
+		if not any(
+			ch['letter'] == item['letter'] and ch['match'] == item['match'] for ch in by_ppid.get(item['pid'], ())
+		)
+	]
 
 
 def copilot_usage(sessions, db_path=None):
 	try:
-		db = db_path or (HOME / '.copilot/session-store.db')
+		base = Path(os.environ.get('COPILOT_HOME') or HOME / '.copilot')
+		db = db_path or (base / 'session-store.db')
 		con = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=0.1)
 		con.row_factory = sqlite3.Row
 		cols = {r['name'] for r in con.execute('PRAGMA table_info(assistant_usage_events)')}
@@ -762,6 +1299,8 @@ def copilot_usage(sessions, db_path=None):
 			)
 			if not row:
 				continue
+			a['session_id'] = row['id']
+			a['session_dir'] = str(base / 'session-state' / str(row['id']))
 			keys = [k for k in ('input_tokens', 'output_tokens', 'model') if k in cols]
 			if keys:
 				ev = con.execute(
@@ -776,6 +1315,215 @@ def copilot_usage(sessions, db_path=None):
 		con.close()
 	except Exception:
 		pass
+
+
+def extract_flag_arg(args, *flags):
+	for i, a in enumerate(args):
+		if a in flags and i + 1 < len(args):
+			return args[i + 1]
+		for fl in flags:
+			if a.startswith(fl + '='):
+				return a.split('=', 1)[1]
+	return ''
+
+
+def agy_usage(sessions, brain_dir=None):
+	agy_rows = [a for a in sessions if a['letter'] == 'G']
+	if not agy_rows:
+		return
+	root = Path(brain_dir) if brain_dir else (HOME / '.gemini/antigravity-cli/brain')
+	logs = sorted(
+		glob.glob(str(root / '*/.system_generated/logs/transcript.jsonl')),
+		key=os.path.getmtime,
+		reverse=True,
+	)
+	# Exclude child subagent conversations from top-level process matching so subagents nest under their parent.
+	parsed = []
+	by_cid = {}
+	child_ids = set()
+	for log in logs[: max(16, len(agy_rows) * 4)]:
+		cid = Path(log).parents[2].name
+		tok = agy_tokens(log)
+		child_ids.update((tok.get('children') or {}).keys())
+		entry = (cid, log, tok)
+		parsed.append(entry)
+		by_cid[cid] = entry
+	top_logs = [e for e in parsed if e[0] not in child_ids] or parsed
+	used_cids = set()
+	unmatched = []
+	for a in agy_rows:
+		explicit = extract_flag_arg(procargs(a['pid']), '--conversation', '--conversation-id', '-c')
+		if explicit and explicit in by_cid:
+			cid, log, tok = by_cid[explicit]
+			used_cids.add(cid)
+			_apply_agy_match(a, root, cid, log, tok)
+		else:
+			unmatched.append(a)
+	remaining = [e for e in top_logs if e[0] not in used_cids]
+	for a, (cid, log, tok) in zip(unmatched, remaining, strict=False):
+		_apply_agy_match(a, root, cid, log, tok)
+
+
+def _apply_agy_match(a, root, cid, log, tok):
+	try:
+		mt = os.path.getmtime(log)
+		a['session_id'] = cid
+		a['brain_dir'] = str(root)
+		a['has_transcript'] = True
+		if tok.get('in') or tok.get('out') or tok.get('prompt') or tok.get('doing'):
+			a['tok'] = tok
+		if tok.get('model'):
+			a['model'] = tok['model']
+		# Authoritative transcript busy state: avoids false CPU-blip flickers when idle and drops idle immediately on DONE.
+		a['state'] = 'work' if tok.get('busy') and time.time() - mt < 120 else 'idle'
+	except Exception:
+		pass
+
+
+def vibe_usage(sessions, table=None, vibe_dir=None):
+	"""Enrich live Mistral Vibe sessions from active lockfiles + unified .session-index.json; return subagent index."""
+	vibe_rows = [a for a in sessions if a['letter'] == 'V']
+	if not vibe_rows:
+		return {}
+	base = Path(vibe_dir) if vibe_dir else (Path(os.environ.get('VIBE_HOME') or HOME / '.vibe') / 'logs/session')
+	table = table or {}
+	# Map lockfile process_id (and its ancestor PIDs, e.g. vibe-app-server -> vibe-rs) to active session_id.
+	pid_to_sid = {}
+	active_dir = base / 'active'
+	if active_dir.is_dir():
+		for lf in active_dir.glob('*.lock.json'):
+			try:
+				ld = json.loads(lf.read_text())
+				sid = str(ld.get('session_id') or lf.name.removesuffix('.lock.json'))
+				lpid = int(ld.get('process_id') or 0)
+				cur = lpid
+				seen = set()
+				while cur > 1 and cur not in seen:
+					seen.add(cur)
+					pid_to_sid[cur] = sid
+					pi = table.get(cur)
+					cur = pi['ppid'] if pi else 0
+			except Exception:
+				pass
+	index_path = base / 'unified/.session-index.json'
+	entries = []
+	try:
+		if index_path.is_file():
+			entries = json.loads(index_path.read_text()).get('entries') or []
+	except Exception:
+		entries = []
+	by_sid = {}
+	sub_index = {}
+	now = time.time()
+	for ent in entries:
+		if not isinstance(ent, dict):
+			continue
+		ident = ent.get('identity') or {}
+		meta = ent.get('metadata') or {}
+		sess = ent.get('session') or {}
+		sid = str(ident.get('session_id') or sess.get('id') or '')
+		if not sid:
+			continue
+		tu = sess.get('tokenUsage') or {}
+		cu = sess.get('contextUsage') or {}
+		win = None
+		cat = meta.get('completion_catalogue')
+		if isinstance(cat, str) and cat:
+			with contextlib.suppress(Exception):
+				win = json.loads(cat).get('context_window')
+		in_raw = int(tu.get('inputTokens') or 0)
+		cache_t = int(tu.get('cachedInputTokens') or 0)
+		tok = {
+			'in': max(0, in_raw - cache_t),
+			'cache': cache_t,
+			'out': int(tu.get('outputTokens') or 0),
+			'ctx': cu.get('totalTokens') or cu.get('inputTokens'),
+			'window': win,
+			'title': sess.get('title'),
+			'prompt': sess.get('preview'),
+			'model': meta.get('active_model'),
+			'effort': meta.get('reasoning_effort'),
+		}
+		st_type = str((sess.get('status') or {}).get('type') or 'idle').lower()
+		state = (
+			'idle'
+			if st_type in ('idle', 'completed', 'done', 'stopped')
+			else 'wait'
+			if any(w in st_type for w in ('wait', 'approv', 'perm', 'input'))
+			else 'work'
+		)
+		upd_ms = sess.get('updatedAt') or sess.get('createdAt') or 0
+		upd_s = upd_ms / 1000.0 if upd_ms > 1e11 else float(upd_ms)
+		info = {
+			'sid': sid,
+			'parent': ident.get('parent_session_id') or sess.get('parentSessionId'),
+			'model': meta.get('active_model'),
+			'effort': meta.get('reasoning_effort'),
+			'role': meta.get('agent_name') or 'sub',
+			'tok': tok,
+			'state': state,
+			'since': (sess.get('createdAt') or 0) / 1000.0 or upd_s or now,
+			'updated': upd_s,
+		}
+		by_sid[sid] = info
+		if info['parent'] and (state != 'idle' or (upd_s and now - upd_s < 90)):
+			sub_index.setdefault(str(info['parent']), []).append(
+				{
+					'id': sid,
+					'type': info['role'],
+					'description': info['tok'].get('title') or info['tok'].get('prompt') or '',
+					'since': info['since'],
+					'tok': tok,
+					'state': state,
+					'children': [],
+				}
+			)
+	for a in vibe_rows:
+		sid = pid_to_sid.get(a['pid'])
+		if sid:
+			a['session_id'] = sid
+		info = by_sid.get(sid) if sid else None
+		if info:
+			a['has_transcript'] = True
+			a['tok'] = info['tok']
+			if info['model']:
+				a['model'] = info['model']
+			if info['effort']:
+				a['effort'] = info['effort']
+			a['state'] = info['state']
+	return sub_index
+
+
+def cursor_usage(sessions, projects_dir=None):
+	cur_rows = [a for a in sessions if a['letter'] == 'U']
+	if not cur_rows:
+		return
+	root = Path(projects_dir) if projects_dir else (HOME / '.cursor/projects')
+	for a in cur_rows:
+		cwd = a.get('cwd') or ''
+		if not cwd:
+			continue
+		proj_slug = slug(cwd).lstrip('-')
+		logs = sorted(
+			glob.glob(str(root / proj_slug / 'agent-transcripts/*/*.jsonl')),
+			key=os.path.getmtime,
+			reverse=True,
+		)
+		if not logs:
+			continue
+		try:
+			mt = os.path.getmtime(logs[0])
+			sdir = Path(logs[0]).parent
+			a['session_id'] = sdir.name
+			a['session_dir'] = str(sdir)
+			a['has_transcript'] = True
+			tok = cursor_tokens(logs[0])
+			if tok.get('prompt') or tok.get('doing'):
+				a['tok'] = tok
+			if time.time() - mt < 10:
+				a['state'] = 'work'
+		except Exception:
+			pass
 
 
 def local_lines():
@@ -805,6 +1553,56 @@ def activity(a):
 	return a.get('waiting') if a['state'] == 'wait' else a['tok'].get('doing') if a['state'] == 'work' else None
 
 
+def count_descendants(node):
+	total = 0
+	for ch in node.get('children', ()):
+		total += 1 + count_descendants(ch)
+	return total
+
+
+def has_active(node):
+	if node.get('state') in ('work', 'wait'):
+		return True
+	return any(has_active(ch) for ch in node.get('children', ()))
+
+
+def flatten_tree(roots, active_only=False, collapsed=None):
+	"""Flatten nested agent/subagent tree into render rows with proper ├─ / └─ / │  connectors."""
+	collapsed = collapsed or set()
+	rows = []
+
+	def emit(node, prefix='', is_last=True, is_root=True, depth=0):
+		if active_only and not has_active(node):
+			return
+		nid = node.get('nid')
+		kids = [ch for ch in node.get('children', ()) if not active_only or has_active(ch)]
+		is_collapsed = bool(nid and nid in collapsed and kids)
+		conn = '' if is_root else (prefix + ('└─' if is_last else '├─'))
+		child_prefix = '' if is_root else (prefix + ('  ' if is_last else '│ '))
+		detail_prefix = child_prefix + ('│ ' if kids and not is_collapsed else '  ')
+		row = dict(node)
+		row.pop('children', None)
+		row['indent'] = conn
+		row['depth'] = depth
+		row['has_kids'] = bool(kids)
+		row['collapsed'] = is_collapsed
+		if is_collapsed:
+			row['hidden_count'] = count_descendants(node)
+		rows.append(row)
+		if node.get('act'):
+			rows.append({'kind': 'activity', 'text': detail_prefix + '→ ' + node['act'], 'pid': node.get('pid')})
+		if node.get('tok_line'):
+			rows.append({'kind': 'tokens', 'text': detail_prefix + node['tok_line'], 'pid': node.get('pid')})
+		if is_collapsed:
+			return
+		for i, ch in enumerate(kids):
+			emit(ch, child_prefix, i == len(kids) - 1, False, depth + 1)
+
+	for r in roots:
+		emit(r, '', True, True, 0)
+	return rows
+
+
 def scan(sync=False):
 	global LIVE  # noqa: PLW0603 rebinding is atomic for the limits thread; clear+update is not
 	table = read_proc_table()
@@ -813,9 +1611,12 @@ def scan(sync=False):
 	codex_list = live_codex(table)
 	agents = claude + codex_list + live_misc(table, {a['pid'] for a in claude + codex_list})
 	copilot_usage(agents)
+	agy_usage(agents)
+	cursor_usage(agents)
+	vibe_subs = vibe_usage(agents, table)
 	for a in agents:
-		if a.get('misc'):
-			limit = 2 if a.get('ollama_runner') else 5
+		if a.get('misc') and not a.get('has_transcript') and a['state'] != 'work':
+			limit = 2 if a.get('daemon_model') else 5
 			a['state'] = 'work' if cpu_percent(a['pid'], table, stamp) > limit else 'idle'
 	for p in CPU_PREV.keys() - table.keys():
 		del CPU_PREV[p]
@@ -827,13 +1628,13 @@ def scan(sync=False):
 	)
 	local = local_lines() if runners else []
 
-	def lrow(m, indent):
+	def lnode(m):
 		return {
 			'state': 'work',
 			'letter': 'L',
-			'indent': indent,
 			'name': m['text'],
 			'since': runners[0]['since'] if len(runners) == 1 else None,
+			'children': [],
 		}
 
 	claimed = {}
@@ -847,9 +1648,6 @@ def scan(sync=False):
 	bypid = {a['pid']: a for a in agents}
 	total_in = sum(a['tok'].get('in', 0) for a in agents)
 	total_out = sum(a['tok'].get('out', 0) for a in agents)
-	rows = ['HEAD']
-	if not agents:
-		rows.append('no live sessions')
 	children = {a['pid']: [] for a in agents}
 	roots = []
 	for a in agents:
@@ -867,69 +1665,141 @@ def scan(sync=False):
 			parent = pi['ppid']
 		else:
 			roots.append(a)
-	seen = set()
+	seen_pids = set()
+	sub_ctx = {
+		'codex_subs': codex_subagent_index(skip_paths=[a.get('rollout') for a in agents if a.get('rollout')])
+		if 'X' in LIVE
+		else {},
+		'vibe_subs': vibe_subs,
+	}
 
-	def add(a, indent=''):
-		nonlocal total_in, total_out
-		if a['pid'] in seen:
-			return
-		seen.add(a['pid'])
-		t = a['tok']
-		rows.append(
-			{
-				'state': a['state'],
-				'letter': a['letter'],
-				'indent': indent,
-				'name': a['name'],
-				'meta': ' '.join(x for x in (model_short(a['model']), a.get('effort')) if x),
-				'ultra': a.get('ultra'),
-				'since': a['since'],
-				'pid': a['pid'],
-				'topic': topic(a),
+	all_events = []
+
+	def tag_events(raw_events, src, pid, nid):
+		tagged = []
+		for ev in raw_events or ():
+			item = {
+				'ts': float(ev.get('ts') or 0.0),
+				'kind': ev.get('kind') or 'tool',
+				'src': src,
+				'dst': ev.get('dst') or '',
+				'text': ev.get('text') or '',
+				'pid': pid,
+				'nid': nid,
+				'host': HOST,
 			}
-		)
-		pad = ' ' * (len(indent) + 2)
-		if act := activity(a):
-			rows.append({'kind': 'activity', 'text': pad + '→ ' + act})
-		detail = ' '.join(f'{k} {fmt(t[k])}' for k in ('in', 'cache', 'out', 'ctx') if t.get(k) is not None)
-		if detail:
-			rows.append(
-				{'kind': 'tokens', 'text': pad + detail + (f"/{fmt(t.get('window'))}" if t.get('window') else '')}
-			)
-		for m in claimed.get(a['pid'], []):
-			rows.append(lrow(m, pad + '└ '))
-		if a['letter'] == 'C':
-			for sub in claude_subagents(a.get('project_dir', ''), a.get('session_id', '')):
-				st = sub['tok']
-				rows.append(
+			tagged.append(item)
+			all_events.append(item)
+		return tagged[-16:]
+
+	def agy_inbox_events(a, dst_label):
+		if a.get('letter') != 'G' or not a.get('session_id') or not a.get('brain_dir'):
+			return []
+		msg_dir = Path(a['brain_dir']) / str(a['session_id']) / '.system_generated/messages'
+		if not msg_dir.is_dir():
+			return []
+		out = []
+		for mf in sorted(msg_dir.glob('*.json'), key=os.path.getmtime, reverse=True)[:8]:
+			if mf.name == 'read.json':
+				continue
+			try:
+				md = json.loads(mf.read_text())
+				sender = str(md.get('sender') or '').split('/')[-1]
+				if not sender or sender == 'user':
+					continue
+				if UUID_RE.fullmatch(sender):
+					sender = sender[:8]
+				title = (md.get('renderDetails') or {}).get('messageTitle') or md.get('content') or ''
+				out.append(
 					{
-						'state': sub['state'],
-						'letter': 'A',
-						'indent': pad + '└ ',
-						'name': sub['type'],
-						'meta': ' '.join(
-							x for x in (st.get('model') and model_short(st['model']), st.get('effort')) if x
-						),
-						'since': sub['since'],
-						'desc': oneline(sub['description'], 36),
-						'topic': oneline(sub['description'], 36),
+						'ts': iso_epoch(md.get('timestamp')) or os.path.getmtime(mf),
+						'kind': 'msg',
+						'src': oneline(sender, 20),
+						'dst': dst_label,
+						'text': oneline(title, EVENT_TEXT),
+						'pid': a['pid'],
+						'host': HOST,
 					}
 				)
-				if st.get('doing'):
-					rows.append({'kind': 'activity', 'text': pad + '    → ' + st['doing']})
-				sd = ' '.join(f'{k} {fmt(st[k])}' for k in ('in', 'cache', 'out') if st.get(k) is not None)
-				if sd:
-					rows.append({'kind': 'tokens', 'text': pad + '    ' + sd})
-				total_in += st.get('in', 0)
-				total_out += st.get('out', 0)
-		for ch in children.get(a['pid'], []):
-			add(ch, pad + '└ ')
+			except Exception:
+				pass
+		return out
 
-	for a in roots:
-		add(a)
+	def build_sub(sub, parent_pid, sid):
+		nonlocal total_in, total_out
+		st = sub['tok']
+		total_in += st.get('in', 0)
+		total_out += st.get('out', 0)
+		sd = ' '.join(f'{k} {fmt(st[k])}' for k in ('in', 'cache', 'out') if st.get(k) is not None)
+		label = oneline(sub['type'] or 'sub', 20)
+		nid = f's:{sid}:{sub["id"]}'
+		ev_list = tag_events(st.get('events'), label, parent_pid, nid)
+		return {
+			'nid': nid,
+			'pid': parent_pid,
+			'state': sub['state'],
+			'letter': 'A',
+			'name': sub['type'],
+			'meta': ' '.join(x for x in (st.get('model') and model_short(st['model']), st.get('effort')) if x),
+			'since': sub['since'],
+			'desc': oneline(sub['description'], 36),
+			'topic': oneline(sub['description'], 36),
+			'act': st.get('doing'),
+			'tok_line': sd,
+			'tok_in': st.get('in'),
+			'tok_out': st.get('out'),
+			'tok_ctx': st.get('ctx'),
+			'tok_win': st.get('window'),
+			'events': ev_list,
+			'children': [build_sub(ch, parent_pid, sid) for ch in sub.get('children', ())],
+		}
+
+	def build_agent(a):
+		if a['pid'] in seen_pids:
+			return None
+		seen_pids.add(a['pid'])
+		t = a['tok']
+		detail = ' '.join(f'{k} {fmt(t[k])}' for k in ('in', 'cache', 'out', 'ctx') if t.get(k) is not None)
+		tok_line = detail + (f"/{fmt(t.get('window'))}" if detail and t.get('window') else '')
+		kids = [lnode(m) for m in claimed.get(a['pid'], [])]
+		sid = a.get('session_id') or str(a['pid'])
+		for sub in discover_subagents(a, sub_ctx):
+			kids.append(build_sub(sub, a['pid'], sid))
+		for ch in children.get(a['pid'], []):
+			built = build_agent(ch)
+			if built:
+				kids.append(built)
+		top_txt = topic(a)
+		ev_src = oneline(a['name'] or top_txt or a['letter'], 20)
+		ev_list = tag_events(t.get('events'), ev_src, a['pid'], f'p:{a["pid"]}')
+		inbox = agy_inbox_events(a, ev_src)
+		if inbox:
+			all_events.extend(inbox)
+			ev_list = sorted(ev_list + inbox, key=lambda e: e['ts'])[-16:]
+		return {
+			'nid': f'p:{a["pid"]}',
+			'pid': a['pid'],
+			'state': a['state'],
+			'letter': a['letter'],
+			'name': a['name'],
+			'meta': ' '.join(x for x in (model_short(a['model']), a.get('effort')) if x),
+			'ultra': a.get('ultra'),
+			'since': a['since'],
+			'topic': top_txt,
+			'act': activity(a),
+			'tok_line': tok_line,
+			'tok_in': t.get('in'),
+			'tok_out': t.get('out'),
+			'tok_ctx': t.get('ctx'),
+			'tok_win': t.get('window'),
+			'events': ev_list,
+			'children': kids,
+		}
+
+	tree = [n for a in roots if (n := build_agent(a)) is not None]
 	free = [m for m in local if not any(m in v for v in claimed.values())]
-	if free:
-		rows += [lrow(m, '') for m in free]
+	tree += [lnode(m) for m in free]
+	all_events.sort(key=lambda e: e.get('ts', 0.0), reverse=True)
 	codex = max((a for a in agents if a.get('limits')), key=lambda a: a['mt'], default=None)
 	lims = {'C': LIMITS.get('C'), 'X': codex and codex_limits(codex['limits']), 'P': LIMITS.get('P')}
 	foot = [(k,) + lims[k] for k in 'CXP' if k in LIVE and lims[k] and (lims[k][0] or lims[k][1])]
@@ -938,7 +1808,11 @@ def scan(sync=False):
 		del CACHE[k]
 	TOUCHED.clear()
 	return {
-		'rows': rows,
+		'host': HOST,
+		'ts': time.time(),
+		'tree': tree,
+		'events': all_events[:150],
+		'rows': ['HEAD'] + (flatten_tree(tree) if tree else ['no live sessions']),
 		'foot': foot,
 		'count': len(agents),
 		'work': sum(a['state'] == 'work' for a in agents),
@@ -948,96 +1822,839 @@ def scan(sync=False):
 	}
 
 
-def render(data, width, height=None, colored=True, sel=None, owners=None):
+def parse_remote_spec(spec):
+	"""Parse a remote host spec (string 'host', 'name=cmd...', or dict {'name','cmd'})."""
+	if isinstance(spec, dict):
+		name = str(spec.get('name') or spec.get('host') or 'remote')
+		cmd = spec.get('cmd')
+		if isinstance(cmd, str):
+			cmd = shlex.split(cmd)
+		elif not cmd and spec.get('host'):
+			cmd = [
+				'ssh',
+				'-o',
+				'BatchMode=yes',
+				'-o',
+				'ConnectTimeout=5',
+				str(spec['host']),
+				'PATH="$HOME/.local/bin:$PATH" agent-top --json',
+			]
+		return {'name': name, 'cmd': list(cmd)} if cmd else None
+	if isinstance(spec, str) and spec.strip():
+		s = spec.strip()
+		if '=' in s:
+			name, cmd_s = s.split('=', 1)
+			return {'name': name.strip() or 'remote', 'cmd': shlex.split(cmd_s)}
+		return {
+			'name': s.split('@')[-1].split('.')[0],
+			'cmd': [
+				'ssh',
+				'-o',
+				'BatchMode=yes',
+				'-o',
+				'ConnectTimeout=5',
+				s,
+				'PATH="$HOME/.local/bin:$PATH" agent-top --json',
+			],
+		}
+	return None
+
+
+def poll_remote(remote):
+	name = remote['name']
+	try:
+		r = subprocess.run(
+			remote['cmd'],
+			stdin=subprocess.DEVNULL,
+			capture_output=True,
+			text=True,
+			timeout=6,
+			check=False,
+		)
+		if r.returncode == 0 and r.stdout.strip():
+			payload = json.loads(r.stdout)
+			payload.setdefault('host', name)
+			with REMOTE_LOCK:
+				REMOTE_DATA[name] = {'status': 'ok', 'data': payload, 'at': time.time()}
+			return
+		err = (r.stderr or '').strip().splitlines()
+		msg = oneline(err[-1], 32) if err else f'exit {r.returncode}'
+	except subprocess.TimeoutExpired:
+		msg = 'timeout'
+	except Exception as exc:
+		msg = oneline(str(exc), 32)
+	with REMOTE_LOCK:
+		prev = REMOTE_DATA.get(name) or {}
+		REMOTE_DATA[name] = {'status': 'offline', 'err': msg, 'data': prev.get('data'), 'at': time.time()}
+
+
+def remote_loop():
+	while True:
+		SHOW_SPLIT.wait()
+		if not REMOTES:
+			time.sleep(1)
+			continue
+		threads = [threading.Thread(target=poll_remote, args=(rm,), daemon=True) for rm in REMOTES]
+		for t in threads:
+			t.start()
+		for t in threads:
+			t.join(timeout=7)
+		time.sleep(3)
+
+
+def format_head(data, colored, now, host_label=None, show_hint=True):
+	g, y, d, z = ('\033[32m', '\033[1;33m', '\033[2m', RESET) if colored else ('',) * 4
+	prefix = f'{host_label} · ' if host_label else ''
+	mode_tag = f' [{VIEW["mode"]}]' if VIEW['mode'] != 'tree' else ''
+	filt_tag = ' [active]' if VIEW['active_only'] else ''
+	return (
+		f"{prefix}{data['count']} live"
+		+ (f" · {g}{data['work']} work{z}" if data['work'] else '')
+		+ (f" · {y}{data['wait']} wait{z}" if data['wait'] else '')
+		+ f"  {d}in{z} {fmt(data['in'])} {d}out{z} {fmt(data['out'])}"
+		+ (f'{d}{mode_tag}{filt_tag}{z}' if (mode_tag or filt_tag) else '')
+		+ ('' if not show_hint or VIEW['help'] else f'  {d}? keys{z}')
+		+ (f'  {y}{NOTE[0]}{z}' if show_hint and NOTE[1] > now else '')
+	)
+
+
+def render_wide(rows, data, width, colored, sel, now, tick, host_label, show_hint):
+	g, y, d, z, mag = ('\033[32m', '\033[1;33m', '\033[2m', RESET, '\033[1;35m') if colored else ('',) * 5
+	body = [format_head(data, colored, now, host_label, show_hint)]
+	own = [None]
+	# Column widths scale gently with terminal width.
+	t_w = 7 if VIEW['clock'] else 0
+	tok_w = 11 if VIEW['tokens'] else 0
+	m_w = min(18, max(10, width // 6)) if VIEW['model'] else 0
+	a_w = min(24, max(12, width // 4)) if VIEW['activity'] else 0
+	fixed_cols = (
+		4 + (m_w + 1 if m_w else 0) + (a_w + 1 if a_w else 0) + (tok_w + 1 if tok_w else 0) + (t_w + 1 if t_w else 0)
+	)
+	s_w = max(12, width - fixed_cols)
+
+	hdr_parts = [pad_to('  T ' + 'SESSION', 4 + s_w)]
+	if m_w:
+		hdr_parts.append(pad_to('MODEL', m_w))
+	if a_w:
+		hdr_parts.append(pad_to('ACTIVITY', a_w))
+	if tok_w:
+		hdr_parts.append(pad_to('IN/OUT', tok_w))
+	if t_w:
+		hdr_parts.append(pad_to('TIME', t_w))
+	body.append(d + ' '.join(hdr_parts) + z)
+	own.append(None)
+
+	any_row = False
+	for row in rows:
+		if not isinstance(row, dict) or row.get('kind'):
+			continue
+		any_row = True
+		state = row['state']
+		letter = row['letter']
+		indent = row.get('indent', '')
+		indicator = (
+			SPINNER[tick % len(SPINNER)]
+			if state == 'work'
+			else ('●' if tick % 4 < 2 else ' ')
+			if state == 'wait'
+			else '·'
+		)
+		name = row.get('topic') if VIEW['topic'] and row.get('topic') else row['name']
+		if row.get('collapsed') and row.get('hidden_count'):
+			name = f'{name} (+{row["hidden_count"]})'
+		sc = {'work': g, 'wait': y, 'idle': d}[state] if colored else ''
+		lcol = COLORS.get(letter, '') if colored else ''
+		first = f'{sc}{indicator}{z} {indent}{lcol}{letter}{z} {sc}{name}{z}'
+		parts = [pad_to(first, 4 + s_w)]
+		if m_w:
+			meta = (row.get('meta') or '') + (' ★' if row.get('ultra') else '')
+			mtxt = (mag + meta + z) if (colored and row.get('ultra')) else (sc + meta + z)
+			parts.append(pad_to(mtxt, m_w))
+		if a_w:
+			parts.append(pad_to(d + (row.get('act') or '') + z, a_w))
+		if tok_w:
+			ti, to = row.get('tok_in'), row.get('tok_out')
+			tk = f'{fmt(ti)}/{fmt(to)}' if (ti is not None or to is not None) else ''
+			parts.append(pad_to(d + tk + z, tok_w))
+		if t_w:
+			tm = clock(now - row['since']) if row.get('since') else ''
+			parts.append(pad_to(sc + tm + z, t_w))
+		s = ' '.join(parts)
+		if sel is not None and row.get('pid') == sel:
+			s = (
+				('\033[7m' + s.replace(z, z + '\033[7m') + ' ' * max(0, width - visible_len(s)) + z)
+				if colored
+				else '>' + s[1:]
+			)
+		body.append(s)
+		own.append(row.get('pid'))
+	if not any_row:
+		body.append(d + ('no active sessions' if VIEW['active_only'] else 'no live sessions') + z)
+		own.append(None)
+	return body, own
+
+
+def render(
+	data,
+	width,
+	height=None,
+	colored=True,
+	sel=None,
+	owners=None,
+	host_label=None,
+	show_hint=True,
+	include_foot=True,
+	allow_collapse=True,
+):
 	"""owners, when given, is filled with the agent pid each screen line belongs to (for mouse clicks)."""
 	now = time.time()
 	tick = int(time.monotonic() * 8)
 	g, y, d, z, mag = ('\033[32m', '\033[1;33m', '\033[2m', RESET, '\033[1;35m') if colored else ('',) * 5
-	body = []
-	own = []
-	cur = None
-	for row in data['rows']:
-		cur = row.get('pid', cur) if isinstance(row, dict) else None
-		if row == 'HEAD':
-			s = (
-				f"{data['count']} live"
-				+ (f" · {g}{data['work']} work{z}" if data['work'] else '')
-				+ (f" · {y}{data['wait']} wait{z}" if data['wait'] else '')
-				+ f"  {d}in{z} {fmt(data['in'])} {d}out{z} {fmt(data['out'])}"
-				+ ('' if VIEW['help'] else f'  {d}? keys{z}')
-				+ (f'  {y}{NOTE[0]}{z}' if NOTE[1] > now else '')
-			)
-		elif isinstance(row, str):
-			s = row
-		elif row.get('kind'):
-			if not VIEW[row['kind']]:
-				continue
-			s = d + row['text'] + z
-		else:
-			state = row['state']
-			letter = row['letter']
-			indent = row.get('indent', '')
-			indicator = (
-				SPINNER[tick % len(SPINNER)]
-				if state == 'work'
-				else ('●' if tick % 4 < 2 else ' ')
-				if state == 'wait'
-				else '·'
-			)
-			fixed = (
-				(' ' + row['meta'] if VIEW['model'] and row.get('meta') else '')
-				+ (' ultracode' if VIEW['model'] and row.get('ultra') else '')
-				+ (' ' + clock(now - row['since']) if VIEW['clock'] and row.get('since') else '')
-			)
-			name = row.get('topic') if VIEW['topic'] and row.get('topic') else row['name']
-			desc = ' ' + row['desc'] if row.get('desc') and name != row['desc'] else ''
-			# shorten the name, not the clock, when the row is too wide
-			room = width - 4 - visible_len(indent) - visible_len(fixed)
-			if visible_len(name) > room:
-				name = truncate(name, max(2, room))
-			if colored:
-				sc = {'work': g, 'wait': y, 'idle': d}[state]
-				fixed = fixed.replace(' ultracode', z + mag + ' ultracode' + z + sc)
-				s = (
-					sc
-					+ indicator
-					+ z
-					+ ' '
-					+ indent
-					+ COLORS.get(letter, '')
-					+ letter
-					+ z
-					+ ' '
-					+ sc
-					+ name
-					+ fixed
-					+ desc
-					+ z
-				)
+	# Re-flatten from tree when present so active_only and collapse toggles take effect immediately without rescanning.
+	if 'tree' in data:
+		flat = flatten_tree(
+			data['tree'], active_only=VIEW['active_only'], collapsed=COLLAPSED if allow_collapse else ()
+		)
+		empty_msg = 'no active sessions' if VIEW['active_only'] else 'no live sessions'
+		rows = ['HEAD'] + (flat or [empty_msg])
+	else:
+		rows = data['rows']
+
+	if VIEW['mode'] == 'wide':
+		body, own = render_wide(rows, data, width, colored, sel, now, tick, host_label, show_hint)
+	else:
+		compact = VIEW['mode'] == 'compact'
+		body = []
+		own = []
+		cur = None
+		for row in rows:
+			cur = row.get('pid', cur) if isinstance(row, dict) else None
+			if row == 'HEAD':
+				s = format_head(data, colored, now, host_label, show_hint)
+			elif isinstance(row, str):
+				s = row
+			elif row.get('kind'):
+				if compact or not VIEW[row['kind']]:
+					continue
+				s = d + row['text'] + z
 			else:
-				s = indicator + ' ' + indent + letter + ' ' + name + fixed + desc
-			if sel is not None and row.get('pid') == sel:
-				s = (
-					('\033[7m' + s.replace(z, z + '\033[7m') + ' ' * max(0, width - visible_len(s)) + z)
-					if colored
-					else '>' + s[1:]
+				state = row['state']
+				letter = row['letter']
+				indent = row.get('indent', '')
+				indicator = (
+					SPINNER[tick % len(SPINNER)]
+					if state == 'work'
+					else ('●' if tick % 4 < 2 else ' ')
+					if state == 'wait'
+					else '·'
 				)
-		body.append(s)
-		own.append(cur)
+				tok_inline = ''
+				if compact and VIEW['tokens'] and (row.get('tok_in') is not None or row.get('tok_out') is not None):
+					tok_inline = f' {fmt(row.get("tok_in") or 0)}/{fmt(row.get("tok_out") or 0)}'
+				fixed = (
+					(' ' + row['meta'] if VIEW['model'] and row.get('meta') else '')
+					+ (' ultracode' if VIEW['model'] and row.get('ultra') else '')
+					+ tok_inline
+					+ (' ' + clock(now - row['since']) if VIEW['clock'] and row.get('since') else '')
+				)
+				name = row.get('topic') if VIEW['topic'] and row.get('topic') else row['name']
+				if row.get('collapsed') and row.get('hidden_count'):
+					name = f'{name} (+{row["hidden_count"]})'
+				desc = ' ' + row['desc'] if row.get('desc') and name != row['desc'] and not row.get('collapsed') else ''
+				# shorten the name, not the clock, when the row is too wide
+				room = width - 4 - visible_len(indent) - visible_len(fixed)
+				if visible_len(name) > room:
+					name = truncate(name, max(2, room))
+				if colored:
+					sc = {'work': g, 'wait': y, 'idle': d}[state]
+					fixed = fixed.replace(' ultracode', z + mag + ' ultracode' + z + sc)
+					s = (
+						sc
+						+ indicator
+						+ z
+						+ ' '
+						+ indent
+						+ COLORS.get(letter, '')
+						+ letter
+						+ z
+						+ ' '
+						+ sc
+						+ name
+						+ fixed
+						+ desc
+						+ z
+					)
+				else:
+					s = indicator + ' ' + indent + letter + ' ' + name + fixed + desc
+				if sel is not None and row.get('pid') == sel:
+					s = (
+						('\033[7m' + s.replace(z, z + '\033[7m') + ' ' * max(0, width - visible_len(s)) + z)
+						if colored
+						else '>' + s[1:]
+					)
+			body.append(s)
+			own.append(cur)
+
 	foot = []
-	if VIEW['limits']:
-		foot += [limit_row(*f, colored, now) for f in data['foot']] or [d + 'limits …' + z]
-	if VIEW['help']:
-		foot += [d + x + z for x in LEGEND]
+	if include_foot:
+		if VIEW['limits']:
+			foot += [limit_row(*f, colored, now) for f in data.get('foot', ())] or [d + 'limits …' + z]
+		if VIEW['help']:
+			foot += [d + x + z for x in LEGEND]
 	if height:
 		room = max(0, height - len(foot))
 		if len(body) > room > 1:
-			body = [*body[: room - 1], f'{d}… {len(body) - room + 1} more lines (t a i hide detail){z}']
+			body = [*body[: room - 1], f'{d}… {len(body) - room + 1} more lines (v compact / t a i hide){z}']
 			own = own[: room - 1]
 		body += [''] * (room - len(body))
 	if owners is not None:
 		owners[:] = own
 	return '\n'.join(truncate(s, width) for s in body + foot)
+
+
+def ctx_bar(ctx, window, width=10):
+	if not ctx or not window:
+		return ''
+	pct = min(1.0, max(0.0, ctx / window))
+	fill = round(pct * width)
+	return f'[{"█" * fill}{"░" * (width - fill)}] {int(pct * 100)}%'
+
+
+def fmt_ts(ts):
+	if not ts:
+		return '--:--:--'
+	return datetime.datetime.fromtimestamp(ts).strftime('%H:%M:%S')
+
+
+LANE_COLORS = ('\033[36m', '\033[32m', '\033[94m', '\033[37m', '\033[96m', '\033[92m')
+
+
+def flow_diagram(events, trees, width, height, colored, tick, sel=None):
+	"""Sequence diagram of the newest events, oldest at top: a lifeline per agent, msg/spawn arrows, tool calls as dots."""
+	y, m, d, b, z = ('\033[33m', '\033[35m', '\033[2m', '\033[1m', RESET) if colored else ('',) * 5
+	nodes, kids, names = {}, {}, {}
+
+	def walk(n, host):
+		k = (host, n.get('nid') or str(id(n)))
+		nodes[k] = n
+		kids[k] = [walk(ch, host) for ch in n.get('children', ())]
+		# SendMessage / send_input address agents by id, the last part of the nid
+		for s in (n.get('name'), n.get('topic'), str(n.get('nid') or '').rsplit(':', 1)[-1]):
+			if s:
+				names.setdefault((host, s), k)
+				names.setdefault((host, oneline(s, 20)), k)
+		return k
+
+	for host, tree in trees:
+		for r in tree:
+			walk(r, host)
+
+	def label(k):
+		n = nodes.get(k)
+		return (((n.get('topic') if VIEW['topic'] else None) or n.get('name')) if n else k[1][1:]) or '?'
+
+	def target(e, s):
+		h, dst = e.get('host'), e.get('dst')
+		if e.get('kind') == 'spawn':
+			# subagents share a type name, so match the spawned child by its task, then by name; ended ones by task
+			want = oneline(e.get('text'), 20)
+			cands = kids.get(s, ())
+			hit = next((k for k in cands if oneline(nodes[k].get('topic'), 20) == want), None)
+			if not hit:
+				# by name only for a child that started with this spawn: a live sibling of the same type is not it
+				ts = e.get('ts') or 0.0
+				named = [k for k in cands if nodes[k].get('name') == dst and nodes[k].get('since')]
+				near = min(named, key=lambda k: abs(nodes[k]['since'] - ts), default=None)
+				hit = near if near and abs(nodes[near]['since'] - ts) < 60 else None
+			return hit or (h, '~' + (want or dst))
+		return names.get((h, dst)) or (h, '~' + dst)
+
+	evs = sorted(events, key=lambda e: e.get('ts', 0.0))[-max(1, height - 1) :]
+	multi = len({e.get('host') for e in evs}) > 1
+	rows, used = [], {}
+	for e in evs:
+		h, src = e.get('host'), str(e.get('src') or '?')
+		s = (h, e.get('nid')) if (h, e.get('nid')) in nodes else names.get((h, src)) or (h, '~' + src)
+		t = target(e, s) if e.get('kind') in ('msg', 'spawn') and e.get('dst') else None
+		rows.append((e, s, t))
+		for k in (s, t):
+			if k:
+				used[k] = e.get('ts', 0.0)
+	order = {k: i for i, k in enumerate(nodes)}
+	rank = {h: i for i, (h, _) in enumerate(trees)}
+	lanes = sorted(used, key=lambda k: (rank.get(k[0], len(rank)), order.get(k, len(order))))
+	ts_w, avail = 9, width - 9 - max(16, width // 3)
+	cap = max(1, 1 + (avail - 1) // 4)
+	if len(lanes) > cap:
+		keep = set(sorted(lanes, key=used.get)[-cap:])
+		lanes = [k for k in lanes if k in keep]
+	lane_w = min(22, max(4, (avail - 1) // max(1, len(lanes) - 1)))
+	col = {k: i * lane_w for i, k in enumerate(lanes)}
+	tint = {k: LANE_COLORS[i % len(LANE_COLORS)] if colored else '' for i, k in enumerate(lanes)}
+	span = lane_w * (len(lanes) - 1) + 1
+	text_w = max(0, width - ts_w - span - 1)
+
+	hdr = ' ' * ts_w
+	for i, k in enumerate(lanes):
+		n = nodes.get(k)
+		st = (n or {}).get('state')
+		ind = SPINNER[tick % len(SPINNER)] if st == 'work' else ('●' if tick % 4 < 2 else ' ') if st == 'wait' else '·'
+		last = i == len(lanes) - 1
+		cell = truncate(f'{ind} {label(k)}', max(lane_w - 1, width - visible_len(hdr)) if last else lane_w - 1)
+		cell = f'{b if k == sel else ""}{tint[k] if n else d}{cell}{z}'
+		hdr += cell if last else pad_to(cell, lane_w)
+	out = [hdr]
+	if multi:
+		starts = [k for i, k in enumerate(lanes) if i == 0 or lanes[i - 1][0] != k[0]]
+		ends = [col[k] for k in starts[1:]] + [width - ts_w]
+		out.insert(
+			0, ' ' * ts_w + ''.join(pad_to(f'{b}{k[0]}{z}', e - col[k]) for k, e in zip(starts, ends, strict=True))
+		)
+	blocks = []
+	for e, s, t in rows:
+		cells, paint = [' '] * span, [''] * span
+		for k, x in col.items():
+			cells[x], paint[x] = '│', d + (tint[k] if k == sel else '')
+		rail = ''.join(f'{p}{ch}{z if p else ""}' for ch, p in zip(cells, paint, strict=True))
+		kind, txt, dst = e.get('kind'), e.get('text') or '', e.get('dst') or ''
+		xs, xt = col.get(s), col.get(t)
+		if xs is not None and xt is not None and xs != xt:
+			ac, ch, lab = (y, '─', 'msg') if kind == 'msg' else (m, '╌', 'spawn')
+			lo, hi = sorted((xs, xt))
+			for x in range(lo + 1, hi):
+				cells[x], paint[x] = ch, ac
+			if hi - lo - 1 >= len(lab) + 2:
+				x0 = lo + 1 + (hi - lo - 1 - len(lab)) // 2
+				cells[x0 : x0 + len(lab)] = lab
+			cells[xs], paint[xs] = '●', tint[s]
+			cells[xt], paint[xt] = '▶' if xt > xs else '◀', ac
+			note, ncol = txt, ''
+		else:
+			who = '' if xs is not None else f'{label(s)}: '
+			if kind == 'tool':
+				mark, note, ncol = ('●', tint.get(s, '')), who + txt, d + tint.get(s, '')
+			elif kind == 'wait':
+				mark, note, ncol = ('○', y), f'{who}{txt} {dst}', y
+			else:
+				peer = label(t) if t else dst
+				mark, note, ncol = ('●', y if kind == 'msg' else m), f'{who}{kind} → {peer}: {txt}', ''
+			if xs is not None:
+				cells[xs], paint[xs] = mark
+		line, cur = '', ''
+		for chh, p in zip(cells, paint, strict=True):
+			if p != cur:
+				line += (z if cur else '') + p
+				cur = p
+			line += chh
+		line += z if cur else ''
+		# messages and spawns are the flow itself: wrap them instead of cutting them off
+		wrap = kind in ('msg', 'spawn') and text_w > 12
+		parts = textwrap.wrap(note, text_w, max_lines=3, placeholder=' …') if wrap else [note]
+		parts = parts or ['']
+		blk = [f'{d}{fmt_ts(e.get("ts"))}{z} {line} {ncol}{truncate(parts[0], text_w)}{z if ncol else ""}']
+		blk += [f'{" " * ts_w}{rail} {ncol}{truncate(p, text_w)}{z if ncol else ""}' for p in parts[1:]]
+		blocks.append(blk)
+	room = max(1, height - len(out))
+	body = []
+	for blk in reversed(blocks):
+		if body and len(body) + len(blk) > room:
+			break
+		body = blk + body
+	return out + body[-room:]
+
+
+def render_graph(local_data, remotes_map=None, width=120, height=None, colored=True, sel=None, owners=None):
+	"""Fullscreen topology & communication flow TUI (left: agent card graph, right: inspector + live comms feed)."""
+	now = time.time()
+	tick = int(time.monotonic() * 8)
+	g, y, c, d, b, z = ('\033[32m', '\033[1;33m', '\033[36m', '\033[2m', '\033[1m', RESET) if colored else ('',) * 6
+	remotes_map = remotes_map or {}
+	# Collect host datasets (local + any active remotes when split is enabled).
+	hosts = [(local_data.get('host', HOST), local_data, True)]
+	if VIEW['split'] != 'off' and (REMOTES or remotes_map):
+		rnames = [rm['name'] for rm in REMOTES] or list(remotes_map.keys())
+		for rn in rnames:
+			ent = remotes_map.get(rn)
+			if ent and ent.get('data'):
+				hosts.append((ent['data'].get('host') or rn, ent['data'], False))
+			else:
+				err = (ent or {}).get('err') or 'connecting…'
+				hosts.append(
+					(
+						rn,
+						{'tree': [], 'events': [], 'count': 0, 'work': 0, 'wait': 0, 'in': 0, 'out': 0, '_err': err},
+						False,
+					)
+				)
+
+	tot_live = sum(h[1].get('count', 0) for h in hosts)
+	tot_work = sum(h[1].get('work', 0) for h in hosts)
+	tot_wait = sum(h[1].get('wait', 0) for h in hosts)
+	tot_in = sum(h[1].get('in', 0) for h in hosts)
+	tot_out = sum(h[1].get('out', 0) for h in hosts)
+	host_str = ' + '.join(h[0] for h in hosts)
+	head = (
+		f'{b}{host_str}{z} · {tot_live} live'
+		+ (f' · {g}{tot_work} work{z}' if tot_work else '')
+		+ (f' · {y}{tot_wait} wait{z}' if tot_wait else '')
+		+ f'  {d}in{z} {fmt(tot_in)} {d}out{z} {fmt(tot_out)}'
+		+ f'  {d}[graph · feed:{FEED_FILTER[0]}]{z}'
+		+ (f'  {y}{NOTE[0]}{z}' if NOTE[1] > now else f'  {d}g back · tab feed · d split · ? keys{z}')
+	)
+
+	foot = []
+	if VIEW['limits']:
+		foot += [limit_row(*f, colored, now) for f in local_data.get('foot', ())] or [d + 'limits …' + z]
+	if VIEW['help']:
+		foot += [
+			d + x + z for x in (*LEGEND, '● tool call  ─msg─▶ message  ╌spawn╌▶ new agent  ○ wait  dim lane: ended')
+		]
+	two_pane = width >= 96
+	# cards hold a 36-char topic, model, clock and activity; the rest goes to the flow diagram
+	left_w = max(44, min(80, (width - 3) * 7 // 20)) if two_pane else width
+	right_w = (width - 3 - left_w) if two_pane else width
+
+	# Walk all trees to locate the inspected node and build left-pane card graph.
+	inspected = None
+	inspected_host = hosts[0][0]
+	first_node = None
+	left_lines = []
+	left_own = []
+
+	def emit_card(node, host_name, is_local, prefix='', is_last=True, is_root=True):
+		nonlocal inspected, inspected_host, first_node
+		if VIEW['active_only'] and not has_active(node):
+			return
+		if first_node is None:
+			first_node = (node, host_name)
+		if is_local and sel is not None and node.get('pid') == sel and inspected is None:
+			inspected = node
+			inspected_host = host_name
+		nid = node.get('nid')
+		kids = [ch for ch in node.get('children', ()) if not VIEW['active_only'] or has_active(ch)]
+		is_collapsed = bool(is_local and nid and nid in COLLAPSED and kids)
+		state = node.get('state', 'idle')
+		letter = node.get('letter', '?')
+		ind = (
+			SPINNER[tick % len(SPINNER)]
+			if state == 'work'
+			else ('●' if tick % 4 < 2 else ' ')
+			if state == 'wait'
+			else '·'
+		)
+		sc = {'work': g, 'wait': y, 'idle': d}.get(state, '') if colored else ''
+		lcol = COLORS.get(letter, '') if colored else ''
+		is_sel = node is inspected  # subagents share their session's pid; highlight one card
+		edge = '' if is_root else (prefix + ('└─▶ ' if is_last else '├─▶ '))
+		cont = '' if is_root else (prefix + ('    ' if is_last else '│   '))
+		card_w = max(24, left_w - visible_len(edge))
+		inner_w = card_w - 4
+
+		label = node.get('topic') if VIEW['topic'] and node.get('topic') else node.get('name', '?')
+		if is_collapsed:
+			label = f'{label} (+{count_descendants(node)})'
+		meta = node.get('meta') or ''
+		tm = clock(now - node['since']) if VIEW['clock'] and node.get('since') else ''
+		right_meta = ' '.join(x for x in (meta if VIEW['model'] else '', tm) if x)
+		title_room = max(6, inner_w - visible_len(right_meta) - 5)
+		hdr_left = f'{sc}{ind}{z} {lcol}{letter}{z} {b if is_sel else sc}{truncate(label, title_room)}{z}'
+		hdr_gap = max(1, inner_w - visible_len(hdr_left) - visible_len(right_meta))
+		hdr_body = hdr_left + (' ' * hdr_gap) + (d + right_meta + z if right_meta else '')
+
+		# Second line: tokens + context meter + live activity
+		parts = []
+		if VIEW['tokens'] and (node.get('tok_in') is not None or node.get('tok_out') is not None):
+			parts.append(f'in {fmt(node.get("tok_in") or 0)} out {fmt(node.get("tok_out") or 0)}')
+		bar = ctx_bar(node.get('tok_ctx'), node.get('tok_win'), 8)
+		if bar:
+			parts.append(bar)
+		if VIEW['activity'] and node.get('act'):
+			parts.append(f'→ {node["act"]}')
+		body_txt = d + truncate(' · '.join(parts) if parts else state, inner_w) + z
+
+		# Optional third line inside card: inter-agent communication partners
+		partners = {}
+		self_name = node.get('name', '')
+		for ev in node.get('events') or ():
+			if ev.get('kind') in ('msg', 'spawn'):
+				peer = ev.get('dst') if ev.get('dst') and ev.get('dst') != self_name else ev.get('src')
+				if peer and peer != self_name:
+					partners[peer] = partners.get(peer, 0) + 1
+		comms_txt = ''
+		if partners:
+			ptxt = ', '.join(f'{k}({v})' for k, v in list(partners.items())[:4])
+			comms_txt = f'{y}⇄{z} {c}{truncate(ptxt, max(6, inner_w - 2))}{z}'
+
+		bcol = (y if is_sel else sc if state == 'work' else d) if colored else ''
+		tl, hbar, tr, vl, bl, br = ('┏', '━', '┓', '┃', '┗', '┛') if is_sel else ('┌', '─', '┐', '│', '└', '┘')
+		top_line = f'{edge}{bcol}{tl}{hbar * (card_w - 2)}{tr}{z}'
+		mid1 = f'{cont}{bcol}{vl}{z} {pad_to(hdr_body, inner_w)} {bcol}{vl}{z}'
+		mid2 = f'{cont}{bcol}{vl}{z} {pad_to(body_txt, inner_w)} {bcol}{vl}{z}'
+		stem = '┬' if kids and not is_collapsed else hbar
+		bot_line = f'{cont}{bcol}{bl}{hbar}{stem}{hbar * max(0, card_w - 4)}{br}{z}'
+
+		pid_own = node.get('pid') if is_local else None
+		card_lines = [top_line, mid1, mid2]
+		if comms_txt:
+			card_lines.append(f'{cont}{bcol}{vl}{z} {pad_to(comms_txt, inner_w)} {bcol}{vl}{z}')
+		card_lines.append(bot_line)
+		for ln in card_lines:
+			left_lines.append(ln)
+			left_own.append(pid_own)
+
+		if is_collapsed:
+			return
+		child_prefix = cont + ' '
+		for i, ch in enumerate(kids):
+			emit_card(ch, host_name, is_local, child_prefix, i == len(kids) - 1, False)
+
+	for hname, hdata, is_local in hosts:
+		if len(hosts) > 1:
+			err = hdata.get('_err')
+			banner = f'── {hname} ({err}) ' if err else f'── {hname} ({hdata.get("count", 0)} live) '
+			left_lines.append(d + banner + '─' * max(0, left_w - visible_len(banner)) + z)
+			left_own.append(None)
+		tree = hdata.get('tree') or []
+		if not tree:
+			if not hdata.get('_err'):
+				left_lines.append(d + '  no live sessions' + z)
+				left_own.append(None)
+			continue
+		for root in tree:
+			emit_card(root, hname, is_local, '', True, True)
+
+	if inspected is None and first_node is not None:
+		inspected, inspected_host = first_node
+
+	insp_w = left_w if two_pane else width
+	insp_lines = [f'{b}INSPECTOR{z} {d}({inspected_host}){z}']
+	if inspected:
+		st = inspected.get('state', 'idle')
+		sc = {'work': g, 'wait': y, 'idle': d}.get(st, '') if colored else ''
+		lname = inspected.get('topic') or inspected.get('name', '?')
+		insp_lines.append(
+			f'{COLORS.get(inspected.get("letter", "?"), "") if colored else ""}{inspected.get("letter", "?")}{z} {b}{truncate(lname, max(10, insp_w - 4))}{z}'
+		)
+		tm = clock(now - inspected['since']) if inspected.get('since') else '-'
+		insp_lines.append(f'{d}state{z} {sc}{st}{z}  {d}pid{z} {inspected.get("pid") or "-"}  {d}time{z} {tm}')
+		if inspected.get('meta'):
+			insp_lines.append(f'{d}model{z} {inspected["meta"]}')
+		if inspected.get('tok_line'):
+			bar = ctx_bar(inspected.get('tok_ctx'), inspected.get('tok_win'), 10)
+			insp_lines.append(f'{d}tok  {z} {inspected["tok_line"]}' + (f'  {bar}' if bar else ''))
+		desc_n = count_descendants(inspected)
+		ev_list = inspected.get('events') or []
+		spawns = sum(1 for e in ev_list if e.get('kind') == 'spawn')
+		msgs = sum(1 for e in ev_list if e.get('kind') == 'msg')
+		insp_lines.append(f'{d}flow {z} {desc_n} children · {c}{spawns} spawns{z} · {y}{msgs} msgs{z}')
+		if inspected.get('act'):
+			insp_lines.append(f'{d}now  {z} {g}→{z} {truncate(inspected["act"], max(8, insp_w - 8))}')
+	else:
+		insp_lines.append(d + 'no live agents to inspect' + z)
+
+	# Gather chronological events from local + active remotes
+	merged_ev = []
+	for hname, hdata, _ in hosts:
+		for ev in hdata.get('events') or ():
+			item = dict(ev)
+			item.setdefault('host', hname)
+			merged_ev.append(item)
+	merged_ev.sort(key=lambda e: e.get('ts', 0.0), reverse=True)
+	filt = FEED_FILTER[0]
+	if filt == 'comms':
+		merged_ev = [e for e in merged_ev if e.get('kind') in ('spawn', 'msg', 'wait')]
+	elif filt == 'selected' and inspected is not None:
+		sel_pid = inspected.get('pid')
+		merged_ev = [e for e in merged_ev if e.get('pid') == sel_pid]
+
+	feed_hdr = f'{b}LIVE FLOW & COMMS{z} {d}[{filt} · Tab]{z}'
+	room = max(6, height - 1 - len(foot)) if height else None
+	if not room:
+		flow_h = 41
+	elif two_pane:
+		flow_h = room - 1
+	else:
+		flow_h = max(2, max(6, room // 2, room - 1 - len(left_lines)) - len(insp_lines) - 2)
+	if merged_ev:
+		trees = [(h, hd.get('tree') or []) for h, hd, _ in hosts]
+		sel_key = (inspected_host, inspected.get('nid')) if inspected else None
+		flow = flow_diagram(merged_ev, trees, right_w, flow_h, colored, tick, sel_key)
+	else:
+		flow = [d + ('no inter-agent comms yet' if filt == 'comms' else 'no recent tool/comm events') + z]
+
+	if two_pane:
+		insp_block = [d + ('─' * left_w) + z, *insp_lines]
+		if room is not None:
+			left_lines = left_lines[: room - len(insp_block)]
+			left_own = left_own[: room - len(insp_block)]
+		left_lines += insp_block
+		left_own += [None] * len(insp_block)
+		right_lines = [feed_hdr, *flow]
+		if room is not None:
+			left_lines = left_lines[:room] + [''] * max(0, room - len(left_lines))
+			left_own = left_own[:room] + [None] * max(0, room - len(left_own))
+			right_lines = right_lines[:room] + [''] * max(0, room - len(right_lines))
+		n = max(len(left_lines), len(right_lines))
+		left_lines += [''] * (n - len(left_lines))
+		left_own += [None] * (n - len(left_own))
+		right_lines += [''] * (n - len(right_lines))
+		sep = f' {d}│{z} '
+		body = [head] + [
+			pad_to(a, left_w) + sep + truncate(r, right_w) for a, r in zip(left_lines, right_lines, strict=True)
+		]
+		own = [None, *left_own]
+	else:
+		right_lines = [*insp_lines, d + ('─' * width) + z, feed_hdr, *flow]
+		if room is not None and len(left_lines) + 1 + len(right_lines) > room:
+			bot_cap = min(len(right_lines), max(6, room // 2))
+			top_cap = max(4, room - 1 - bot_cap)
+			left_lines = left_lines[:top_cap]
+			left_own = left_own[:top_cap]
+			right_lines = right_lines[:bot_cap]
+		body = [head, *left_lines, d + ('─' * width) + z, *right_lines]
+		own = [None, *left_own, None, *([None] * len(right_lines))]
+		if room is not None:
+			body = body[: room + 1] + [''] * max(0, room + 1 - len(body))
+			own = own[: room + 1]
+
+	if owners is not None:
+		owners[:] = own
+	return '\n'.join(truncate(x, width) for x in body + foot)
+
+
+def render_remote_pane(name, entry, width, height, colored):
+	d, y, z = ('\033[2m', '\033[1;33m', RESET) if colored else ('', '', '')
+	if not entry:
+		lines = [f'{name} · {d}connecting…{z}']
+	elif entry.get('status') == 'ok' and entry.get('data'):
+		label = entry['data'].get('host') or name
+		return render(
+			entry['data'],
+			width,
+			height,
+			colored,
+			sel=None,
+			owners=None,
+			host_label=label,
+			show_hint=False,
+			include_foot=False,
+			allow_collapse=False,
+		).split('\n')
+	else:
+		label = (entry.get('data') or {}).get('host') or name
+		err = entry.get('err') or 'unreachable'
+		lines = [f'{label} · {y}offline{z} {d}({err}){z}']
+		if entry.get('data'):
+			stale = render(
+				entry['data'],
+				width,
+				max(1, (height or 10) - 1),
+				colored,
+				sel=None,
+				owners=None,
+				host_label=None,
+				show_hint=False,
+				include_foot=False,
+				allow_collapse=False,
+			).split('\n')[1:]
+			lines += [d + x + z for x in stale]
+	if height:
+		lines = lines[:height] + [''] * max(0, height - len(lines))
+	return [truncate(x, width) for x in lines]
+
+
+def render_split(local_data, remotes_map, width, height=None, colored=True, sel=None, owners=None, layout=None):
+	"""Render local host above (stack) or alongside (side) configured remote hosts."""
+	now = time.time()
+	d, z = ('\033[2m', RESET) if colored else ('', '')
+	foot = []
+	if VIEW['limits']:
+		foot += [limit_row(*f, colored, now) for f in local_data.get('foot', ())] or [d + 'limits …' + z]
+	if VIEW['help']:
+		foot += [d + x + z for x in LEGEND]
+	room = max(4, height - len(foot)) if height else None
+	remote_names = [rm['name'] for rm in REMOTES] or list(remotes_map.keys())
+	split_layout = layout or VIEW.get('split') or 'stack'
+	# Side-by-side double view only when explicitly in 'side' mode and terminal is wide enough.
+	if split_layout == 'side' and len(remote_names) == 1 and width >= 80:
+		left_w = (width - 3) // 2
+		right_w = width - 3 - left_w
+		local_own = []
+		left = render(
+			local_data,
+			left_w,
+			room,
+			colored,
+			sel=sel,
+			owners=local_own,
+			host_label=local_data.get('host', HOST),
+			show_hint=True,
+			include_foot=False,
+		).split('\n')
+		rname = remote_names[0]
+		right = render_remote_pane(rname, remotes_map.get(rname), right_w, room, colored)
+		n = max(len(left), len(right))
+		left += [''] * (n - len(left))
+		right += [''] * (n - len(right))
+		sep = f' {d}│{z} '
+		merged = [pad_to(a, left_w) + sep + truncate(b, right_w) for a, b in zip(left, right, strict=True)]
+		if owners is not None:
+			owners[:] = local_own
+		return '\n'.join(merged + [truncate(x, width) for x in foot])
+
+	# Stacked layout: render each host naturally, only capping heights if the combined panes exceed `room`.
+	local_own = []
+	local_lines_raw = render(
+		local_data,
+		width,
+		None,
+		colored,
+		sel=sel,
+		owners=local_own,
+		host_label=local_data.get('host', HOST),
+		show_hint=True,
+		include_foot=False,
+	).split('\n')
+	remote_blocks = [render_remote_pane(rname, remotes_map.get(rname), width, None, colored) for rname in remote_names]
+	all_blocks = [local_lines_raw, *remote_blocks]
+	seps = len(remote_names)
+	if room is not None and sum(len(b) for b in all_blocks) + seps > room:
+		avail = max(len(all_blocks), room - seps)
+		caps = [len(b) for b in all_blocks]
+		while sum(caps) > avail:
+			tallest = max(range(len(caps)), key=lambda idx: caps[idx])
+			if caps[tallest] <= 2:
+				break
+			caps[tallest] -= 1
+		local_own = []
+		local_lines_raw = render(
+			local_data,
+			width,
+			caps[0],
+			colored,
+			sel=sel,
+			owners=local_own,
+			host_label=local_data.get('host', HOST),
+			show_hint=True,
+			include_foot=False,
+		).split('\n')
+		remote_blocks = [
+			render_remote_pane(rname, remotes_map.get(rname), width, caps[i + 1], colored)
+			for i, rname in enumerate(remote_names)
+		]
+	out = list(local_lines_raw)
+	own = list(local_own)
+	for rlines in remote_blocks:
+		out.append(d + ('─' * width) + z)
+		own.append(None)
+		out.extend(rlines)
+		own.extend([None] * len(rlines))
+	if room is not None:
+		out = out[:room] + [''] * max(0, room - len(out))
+		own = own[:room]
+	if owners is not None:
+		owners[:] = own
+	return '\n'.join(truncate(x, width) for x in out + foot)
 
 
 def run(*cmd):
@@ -1157,6 +2774,49 @@ def jump_and_hide(pid):
 		run('xdotool', 'windowminimize', os.environ['WINDOWID'])
 
 
+def load_config():
+	"""Load VIEW settings and configured remotes from config.json."""
+	remotes = []
+	try:
+		raw = json.loads(CONFIG.read_text())
+		if isinstance(raw, dict):
+			for k in VIEW:
+				if k not in raw:
+					continue
+				if k == 'mode':
+					if raw[k] in MODES:
+						VIEW[k] = raw[k]
+				elif k == 'split':
+					if raw[k] in SPLIT_MODES:
+						VIEW[k] = raw[k]
+					elif isinstance(raw[k], bool):
+						VIEW[k] = 'stack' if raw[k] else 'off'
+				else:
+					VIEW[k] = bool(raw[k])
+			for spec in raw.get('remotes') or ():
+				if parsed := parse_remote_spec(spec):
+					remotes.append(parsed)
+	except Exception:
+		pass
+	return remotes
+
+
+def save_view():
+	"""Persist VIEW toggles while preserving non-view keys like `remotes` in config.json."""
+	try:
+		CONFIG.parent.mkdir(parents=True, exist_ok=True)
+		try:
+			existing = json.loads(CONFIG.read_text())
+			if not isinstance(existing, dict):
+				existing = {}
+		except Exception:
+			existing = {}
+		existing.update(VIEW)
+		CONFIG.write_text(json.dumps(existing, indent=1) + '\n')
+	except OSError:
+		pass
+
+
 def selftest():
 	assert slug('/a b_c') == '-a-b-c'
 	assert fmt(1200) == '1.2k' and fmt(999) == '999' and fmt(34000000) == '34M'
@@ -1168,6 +2828,7 @@ def selftest():
 	assert state_for_claude('permission', time.time() - 2) == 'work'
 	assert visible_len('\033[32mabc\033[0m') == 3 and visible_len('界a') == 3
 	assert truncate('\033[32mabcdef\033[0m', 4) == '\033[32mabc…\033[0m' and truncate('界abc', 3) == '界…'
+	assert visible_len(pad_to('\033[32mhi\033[0m', 6)) == 6
 	assert clock(5) == '0:05' and clock(3725) == '1:02:05' and clock(90061) == '1d 01:01:01' and clock(-3) == '0:00'
 	assert dur(4320) == '1h12' and dur(3 * 86400 + 20 * 3600) == '3d20h' and dur(90) == '1m'
 	fake = {10: {'ppid': 1, 'ticks': 7}, 11: {'ppid': 10, 'ticks': 5}, 12: {'ppid': 11, 'ticks': 3}}
@@ -1308,6 +2969,92 @@ def selftest():
 				)
 			)
 		assert token_sum(tr)['model'] is None or token_sum(tr)['model'] != '<synthetic>'
+		# Antigravity incremental transcript reader
+		agy_f = Path(td) / 'agy.jsonl'
+		agy_f.write_text(
+			J({'type': 'USER_INPUT', 'created_at': '2026-11-27T22:00:00Z', 'content': '<USER_REQUEST>\nfix tests'})
+			+ J(
+				{
+					'type': 'PLANNER_RESPONSE',
+					'model': 'gemini-4',
+					'input_tokens': 100,
+					'cache_read_tokens': 40,
+					'output_tokens': 25,
+					'tool_calls': [{'name': 'run_command', 'args': {'CommandLine': 'pytest'}}],
+				}
+			)
+		)
+		at = agy_tokens(agy_f)
+		assert (at['in'], at['cache'], at['out'], at['model'], at['prompt'], at['doing'], at['busy']) == (
+			100,
+			40,
+			25,
+			'gemini-4',
+			'fix tests',
+			'run_command: pytest',
+			True,
+		)
+		with agy_f.open('a') as f:
+			f.write(J({'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'model': 'gemini-4', 'content': 'All fixed.'}))
+		at2 = agy_tokens(agy_f)
+		assert at2['busy'] is False and at2['doing'] is None
+		# Mistral Vibe lock + unified session index + nested subagent
+		vdir = Path(td) / 'vibe_sess'
+		(vdir / 'active').mkdir(parents=True)
+		(vdir / 'unified').mkdir(parents=True)
+		(vdir / 'active' / 'v-root.lock.json').write_text(json.dumps({'process_id': 51, 'session_id': 'v-root'}))
+		(vdir / 'unified' / '.session-index.json').write_text(
+			json.dumps(
+				{
+					'entries': [
+						{
+							'identity': {'session_id': 'v-root', 'parent_session_id': None},
+							'metadata': {'active_model': 'mistral-large-4', 'reasoning_effort': 'high'},
+							'session': {
+								'id': 'v-root',
+								'title': 'Disk check',
+								'status': {'type': 'idle'},
+								'tokenUsage': {'inputTokens': 500, 'cachedInputTokens': 100, 'outputTokens': 50},
+								'contextUsage': {'totalTokens': 200},
+							},
+						},
+						{
+							'identity': {'session_id': 'v-sub', 'parent_session_id': 'v-root'},
+							'metadata': {'active_model': 'mistral-large-4', 'agent_name': 'worker'},
+							'session': {
+								'id': 'v-sub',
+								'title': 'Scan io',
+								'status': {'type': 'running'},
+								'tokenUsage': {'inputTokens': 80, 'cachedInputTokens': 0, 'outputTokens': 20},
+								'updatedAt': int(time.time() * 1000),
+							},
+						},
+					]
+				}
+			)
+		)
+		vsess = [{'pid': 50, 'letter': 'V', 'tok': {}, 'model': 'vibe-rs', 'state': 'idle'}]
+		vsubs = vibe_usage(vsess, {50: {'ppid': 1}, 51: {'ppid': 50}}, vdir)
+		assert vsess[0]['model'] == 'mistral-large-4' and vsess[0]['tok']['in'] == 400 and vsess[0]['has_transcript']
+		vd = discover_subagents(vsess[0], {'vibe_subs': vsubs})
+		assert len(vd) == 1 and vd[0]['type'] == 'worker' and vd[0]['state'] == 'work'
+		# Event classifier & Cursor transcript reader
+		assert classify_tool_event('SendMessage', {'to': 'worker-1', 'summary': 'ping'}, 10)['kind'] == 'msg'
+		assert classify_tool_event('invoke_subagent', {'Role': 'Researcher', 'Prompt': 'scan'}, 11)['kind'] == 'spawn'
+		assert classify_tool_event('wait_agent', {'id': 'a1'}, 12)['kind'] == 'wait'
+		assert classify_tool_event('Read', {'file_path': '/x/a.py'}, 13)['kind'] == 'tool'
+		cur_f = Path(td) / 'cur.jsonl'
+		cur_f.write_text(
+			J({'role': 'user', 'message': {'content': [{'type': 'text', 'text': '<user_query>\nadd mode'}]}})
+			+ J(
+				{
+					'role': 'assistant',
+					'message': {'content': [{'type': 'tool_use', 'name': 'Shell', 'input': {'command': 'ls'}}]},
+				}
+			)
+		)
+		ct = cursor_tokens(cur_f)
+		assert ct['prompt'] == 'add mode' and ct['doing'] == 'Shell: ls' and len(ct['events']) == 1
 		cdb = Path(td) / 'copilot.db'
 		con = sqlite3.connect(cdb)
 		con.execute('CREATE TABLE sessions (id TEXT, cwd TEXT, updated_at TEXT)')
@@ -1395,28 +3142,105 @@ def selftest():
 				'credits': {'balance': '12.5'},
 			}
 		) == ([('5h', 50, None), ('7d', 80, None)], ['credits 12.5'])
+		# Generic directory-based nested subagents (Claude, Cursor, Copilot, etc.)
 		project = Path(td) / 'projects'
 		subdir = project / 'dead' / 'subagents'
 		subdir.mkdir(parents=True)
 		fresh = subdir / 'agent-run.jsonl'
+		nested = subdir / 'agent-child.jsonl'
 		old = subdir / 'agent-done.jsonl'
 		stale = subdir / 'agent-old.jsonl'
 		fresh.write_text(line('r', 5))
+		nested.write_text(line('c', 3))
 		old.write_text(line('d', 7))
 		stale.write_text(line('s', 1))
 		now = time.time()
 		os.utime(fresh, (now, now))
+		os.utime(nested, (now, now))
 		os.utime(stale, (now - 700, now - 700))
 		(subdir / 'agent-run.meta.json').write_text(
-			json.dumps({'agentType': 'Explore', 'description': 'fresh check', 'finished': False})
+			json.dumps({'agentId': 'run', 'agentType': 'Explore', 'description': 'fresh check', 'finished': False})
+		)
+		(subdir / 'agent-child.meta.json').write_text(
+			json.dumps(
+				{
+					'agentId': 'child',
+					'parentAgentId': 'run',
+					'agentType': 'Worker',
+					'description': 'deep',
+					'finished': False,
+				}
+			)
 		)
 		(subdir / 'agent-done.meta.json').write_text(
 			json.dumps({'agentType': 'Plan', 'description': 'done', 'finished': True})
 		)
 		TOUCHED.clear()
-		running = claude_subagents(project, 'dead')
+		running = dir_subagents(subdir)
 		assert len(running) == 1 and running[0]['type'] == 'Explore' and running[0]['tok']['in'] == 5
-		assert {str(fresh)} == TOUCHED, 'finished and stale subagents must not be parsed'
+		assert len(running[0]['children']) == 1 and running[0]['children'][0]['type'] == 'Worker'
+		assert {str(fresh), str(nested)} == TOUCHED, 'finished and stale subagents must not be parsed'
+		# Codex thread-spawned nested subagents (parent -> child -> grandchild)
+		cx_dir = Path(td) / 'codex_sessions'
+		cx_dir.mkdir()
+		(cx_dir / 'rollout-sub1.jsonl').write_text(
+			J(
+				{
+					'type': 'session_meta',
+					'payload': {
+						'id': 'sub-1',
+						'cwd': '/tmp/app',
+						'source': {
+							'subagent': {'thread_spawn': {'parent_thread_id': 'root-x', 'agent_role': 'reviewer'}}
+						},
+					},
+				}
+			)
+			+ J({'type': 'turn_context', 'payload': {'model': 'gpt-6'}})
+		)
+		(cx_dir / 'rollout-sub2.jsonl').write_text(
+			J(
+				{
+					'type': 'session_meta',
+					'payload': {
+						'id': 'sub-2',
+						'cwd': '/tmp/app',
+						'source': {
+							'subagent': {'thread_spawn': {'parent_thread_id': 'sub-1', 'agent_nickname': 'leaf'}}
+						},
+					},
+				}
+			)
+		)
+		cx_idx = codex_subagent_index(cx_dir)
+		cx_subs = discover_subagents({'letter': 'X', 'session_id': 'root-x'}, {'codex_subs': cx_idx})
+		assert len(cx_subs) == 1 and cx_subs[0]['type'] == 'reviewer' and cx_subs[0]['children'][0]['type'] == 'leaf'
+		# Antigravity / Gemini recursive subagent conversation discovery
+		brain = Path(td) / 'brain'
+		cid_p = '11111111-1111-1111-1111-111111111111'
+		cid_c = '22222222-2222-2222-2222-222222222222'
+		for cid, content in (
+			(
+				cid_p,
+				J(
+					{
+						'type': 'PLANNER_RESPONSE',
+						'tool_calls': [{'name': 'invoke_subagent', 'args': {'Role': 'Researcher'}}],
+					}
+				)
+				+ J({'type': 'GENERIC', 'content': f'Launched conversationId: {cid_c}'}),
+			),
+			(
+				cid_c,
+				J({'type': 'USER_INPUT', 'content': 'inspect tree'})
+				+ J({'type': 'PLANNER_RESPONSE', 'model': 'gemini-4', 'input_tokens': 12, 'output_tokens': 3}),
+			),
+		):
+			lp = brain / cid / '.system_generated/logs/transcript.jsonl'
+			lp.parent.mkdir(parents=True)
+			lp.write_text(content)
+		agy_subs = discover_subagents({'letter': 'G', 'session_id': cid_p, 'brain_dir': str(brain)})
+		assert len(agy_subs) == 1 and agy_subs[0]['type'] == 'Researcher' and agy_subs[0]['tok']['in'] == 12
 	u = {
 		'limits': [
 			{'group': 'session', 'percent': 34, 'resets_at': '2026-01-01T01:00:00+00:00', 'scope': None},
@@ -1450,8 +3274,43 @@ def selftest():
 			'quota_snapshots': {'premium_interactions': {'percent_remaining': 66.0}, 'chat': {'unlimited': True}},
 		}
 	)[0][0][:2] == ('prem', 34.0)
+	# Deep tree flattening: connectors, active_only, collapse
+	deep_tree = [
+		{
+			'nid': 'p:1',
+			'pid': 1,
+			'state': 'idle',
+			'letter': 'C',
+			'name': 'root',
+			'meta': 'opus',
+			'since': time.time() - 10,
+			'children': [
+				{
+					'nid': 's:1:a',
+					'pid': 1,
+					'state': 'work',
+					'letter': 'A',
+					'name': 'mid',
+					'act': 'Read: x.py',
+					'children': [
+						{'nid': 'p:2', 'pid': 2, 'state': 'work', 'letter': 'X', 'name': 'leaf', 'children': []},
+					],
+				},
+				{'nid': 'p:3', 'pid': 3, 'state': 'idle', 'letter': 'G', 'name': 'sib', 'children': []},
+			],
+		}
+	]
+	flat = flatten_tree(deep_tree)
+	indents = [r['indent'] for r in flat if not r.get('kind')]
+	assert indents == ['', '├─', '│ └─', '└─'], indents
+	act_flat = flatten_tree(deep_tree, active_only=True)
+	assert [r['name'] for r in act_flat if not r.get('kind')] == ['root', 'mid', 'leaf']
+	col_flat = flatten_tree(deep_tree, collapsed={'p:1'})
+	assert len(col_flat) == 1 and col_flat[0]['hidden_count'] == 3
+	# Render modes: tree, compact, wide + split view
 	sub = {'state': 'idle', 'letter': 'A', 'name': 'Explore', 'desc': 'find x', 'topic': 'find x'}
 	data = {
+		'host': 'laptop',
 		'rows': [
 			'HEAD',
 			{
@@ -1462,6 +3321,8 @@ def selftest():
 				'ultra': True,
 				'since': time.time() - 65,
 				'pid': 7,
+				'tok_in': 1200,
+				'tok_out': 300,
 			},
 			{
 				'state': 'idle',
@@ -1479,8 +3340,8 @@ def selftest():
 		'count': 2,
 		'work': 1,
 		'wait': 0,
-		'in': 0,
-		'out': 0,
+		'in': 1200,
+		'out': 300,
 	}
 	out = render(data, 64, 10, False).split('\n')
 	assert len(out) == 10 and out[1].endswith('opus-5-5 xhigh ultracode 1:05') and len(out[1]) == 64
@@ -1499,15 +3360,104 @@ def selftest():
 	owners = []
 	render(data, 64, 10, False, owners=owners)
 	assert owners == [None, 7, 8, 8]
+	# Compact and wide modes
+	VIEW.update(saved)
+	VIEW['mode'] = 'compact'
+	cout = render(data, 80, 8, False).split('\n')
+	assert all('→ Bash: x' not in ln for ln in cout) and '1.2k/300' in cout[1]
+	VIEW['mode'] = 'wide'
+	wout = render(data, 100, 8, False).split('\n')
+	assert 'SESSION' in wout[1] and 'MODEL' in wout[1]
+	# Split view (side-by-side and stacked) + remote spec parsing
+	VIEW.update(saved)
+	assert parse_remote_spec('box') == {
+		'name': 'box',
+		'cmd': [
+			'ssh',
+			'-o',
+			'BatchMode=yes',
+			'-o',
+			'ConnectTimeout=5',
+			'box',
+			'PATH="$HOME/.local/bin:$PATH" agent-top --json',
+		],
+	}
+	assert parse_remote_spec('pc=ssh -F x pc agent-top --json') == {
+		'name': 'pc',
+		'cmd': ['ssh', '-F', 'x', 'pc', 'agent-top', '--json'],
+	}
+	rmap = {'pc': {'status': 'ok', 'data': {**data, 'host': 'pc'}}}
+	stk_default = render_split(data, rmap, 120, 10, False, layout='stack').split('\n')
+	assert len(stk_default) == 10 and any('─' * 10 in ln for ln in stk_default) and '│' not in stk_default[0]
+	sbs = render_split(data, rmap, 120, 8, False, layout='side').split('\n')
+	assert len(sbs) == 8 and '│' in sbs[0] and 'laptop' in sbs[0] and 'pc' in sbs[0]
+	stk = render_split(data, {'pc': {'status': 'offline', 'err': 'timeout'}}, 64, 10, False, layout='stack').split('\n')
+	assert any('offline' in ln for ln in stk) and any('─' * 10 in ln for ln in stk)
+	# Fullscreen graph & comms TUI view
+	gdata = {
+		**data,
+		'tree': deep_tree,
+		'events': [
+			{
+				'ts': time.time(),
+				'kind': 'msg',
+				'src': 'root',
+				'dst': 'mid',
+				'text': 'check lock',
+				'pid': 1,
+				'host': 'laptop',
+			},
+			{
+				'ts': time.time() - 2,
+				'kind': 'spawn',
+				'src': 'root',
+				'dst': 'leaf',
+				'text': 'run tests',
+				'pid': 1,
+				'host': 'laptop',
+			},
+		],
+	}
+	gowners = []
+	gout = render_graph(gdata, {}, 120, 18, False, sel=1, owners=gowners).split('\n')
+	assert (
+		len(gout) == 18
+		and len(gowners) == 18
+		and all(visible_len(ln) <= 120 for ln in gout)
+		and any('INSPECTOR' in ln for ln in gout)
+		and any('┌' in ln or '┏' in ln for ln in gout)
+	)
+	# root → mid message arrow and root ╌spawn╌▶ leaf matched by its task, one lifeline per agent
+	gev = [{**e, 'nid': 'p:1'} for e in gdata['events']]
+	gdeep = [dict(deep_tree[0], children=[dict(deep_tree[0]['children'][0], topic='run tests')])]
+	fl = flow_diagram(gev, [('laptop', gdeep)], 70, 10, False, 0)
+	assert len(fl) == 3 and fl[1].count('│') + fl[1].count('╌') >= 1, fl
+	assert 'spawn' in fl[1] and '▶' in fl[1] and 'run tests' in fl[1], fl
+	assert 'msg' in fl[2] and '●' in fl[2] and '▶' in fl[2] and 'check lock' in fl[2], fl
+	assert fl[2].index('●') < fl[2].index('▶') and all(visible_len(ln) <= 70 for ln in fl), fl
+	# a message addressed by agent id lands on that agent's lane, not on a dim ended-peer lane
+	byid = flow_diagram([{**gev[0], 'dst': 'a'}], [('laptop', gdeep)], 70, 10, False, 0)
+	assert 'msg' in byid[1] and byid[0].split() == ['·', 'root', SPINNER[0], 'run', 'tests'], byid
+	# an ended subagent's spawn goes to a lane named by its task, never to a live sibling of the same type
+	spawn = {**gev[1], 'dst': 'mid', 'text': 'old job'}
+	mid = gdeep[0]['children'][0]
+	old = [dict(gdeep[0], children=[dict(mid, since=spawn['ts'] - 900)])]
+	gone = flow_diagram([spawn], [('laptop', old)], 70, 10, False, 0)
+	assert gone[0].split()[-2:] == ['old', 'job'] and 'run tests' not in gone[0], gone
+	fresh = [dict(gdeep[0], children=[dict(mid, since=spawn['ts'] + 1)])]
+	assert 'run tests' in flow_diagram([spawn], [('laptop', fresh)], 70, 10, False, 0)[0]
+	gnarrow = render_graph(gdata, {}, 64, 18, False, sel=1).split('\n')
+	assert len(gnarrow) == 18 and any('LIVE FLOW & COMMS' in ln for ln in gnarrow)
 	VIEW.clear()
 	VIEW.update(saved)
+	# Multi-agent detection in live_misc
 	real = procargs
-	globals()['procargs'] = lambda _pid: [
-		'/h/.local/bin/agent',
-		'--use-system-ca',
-		'/h/.local/share/cursor-agent/versions/1/index.js',
-	]
 	try:
+		globals()['procargs'] = lambda _pid: [
+			'/h/.local/bin/agent',
+			'--use-system-ca',
+			'/h/.local/share/cursor-agent/versions/1/index.js',
+		]
 		assert [
 			a['letter'] for a in live_misc({1: {'exe': 'node', 'ppid': 0, 'tty': 1, 'since': 0, 'comm': 'node'}})
 		] == ['U']
@@ -1517,17 +3467,42 @@ def selftest():
 			for a in live_misc({2: {'exe': 'claude', 'ppid': 0, 'tty': 0, 'since': 0, 'comm': 'claude'}})
 		] == [('C', 'sonnet', 'work')]
 		assert live_misc({2: {'exe': 'claude', 'ppid': 0, 'tty': 0, 'since': 0, 'comm': 'claude'}}, {2}) == []
+		for argv_case, want_letter in (
+			(['agy'], 'G'),
+			(['vibe'], 'V'),
+			(['/x/vibe/_bin/vibe-rs'], 'V'),
+			(['opencode'], 'O'),
+			(['python3', '/usr/bin/aider', '--model', 'gpt-5'], 'D'),
+			(['codex', 'exec', '-m', 'gpt-6'], 'X'),
+		):
+			globals()['procargs'] = lambda _pid, av=argv_case: av
+			exe = os.path.basename(argv_case[0])
+			got = live_misc({9: {'exe': exe, 'ppid': 0, 'tty': 1, 'since': 0, 'comm': exe}})
+			assert len(got) == 1 and got[0]['letter'] == want_letter, (argv_case, got)
 	finally:
 		globals()['procargs'] = real
 
 
+def set_maximized(on):
+	wid = os.environ.get('WINDOWID')
+	if not wid:
+		return
+	op = 'add' if on else 'remove'
+	with contextlib.suppress(Exception):
+		subprocess.run(['wmctrl', '-i', '-r', wid, '-b', f'{op},maximized_vert,maximized_horz'], timeout=2, check=False)
+
+
 def fit(cols, rows):
 	wid = os.environ.get('WINDOWID')
+	if not wid:
+		return
 	try:
 		hints = subprocess.run(
 			['xprop', '-id', wid, 'WM_NORMAL_HINTS'], capture_output=True, text=True, timeout=2, check=False
 		).stdout
 		inc = re.search(r'resize increment: (\d+) by (\d+)', hints)
+		if not inc:
+			return
 		base = re.search(r'base size: (\d+) by (\d+)', hints)
 		bw, bh = map(int, base.groups()) if base else (0, 0)
 		cw, ch = map(int, inc.groups())
@@ -1539,33 +3514,96 @@ def fit(cols, rows):
 		pass
 
 
-def save_view():
-	try:
-		CONFIG.parent.mkdir(parents=True, exist_ok=True)
-		CONFIG.write_text(json.dumps(VIEW, indent=1) + '\n')
-	except OSError:
-		pass
+def parse_cli(argv):
+	opts = {
+		'selftest': False,
+		'once': False,
+		'json': False,
+		'no_color': False,
+		'fit': False,
+		'split': None,
+		'mode': None,
+		'remotes': [],
+	}
+	i = 1
+	while i < len(argv):
+		a = argv[i]
+		if a == '--selftest':
+			opts['selftest'] = True
+		elif a == '--once':
+			opts['once'] = True
+		elif a == '--json':
+			opts['json'] = True
+		elif a == '--no-color':
+			opts['no_color'] = True
+		elif a == '--fit':
+			opts['fit'] = True
+		elif a == '--split':
+			if i + 1 < len(argv) and argv[i + 1] in SPLIT_MODES:
+				i += 1
+				opts['split'] = argv[i]
+			else:
+				opts['split'] = 'stack'
+		elif a.startswith('--split='):
+			val = a.split('=', 1)[1]
+			if val in SPLIT_MODES:
+				opts['split'] = val
+		elif a == '--remote' and i + 1 < len(argv):
+			i += 1
+			if parsed := parse_remote_spec(argv[i]):
+				opts['remotes'].append(parsed)
+		elif a == '--mode' and i + 1 < len(argv):
+			i += 1
+			if argv[i] in MODES:
+				opts['mode'] = argv[i]
+		i += 1
+	return opts
 
 
 def main():
-	if '--selftest' in sys.argv:
+	opts = parse_cli(sys.argv)
+	if opts['selftest']:
 		selftest()
 		return 0
+	if opts['json']:
+		scan()
+		time.sleep(0.25)
+		print(json.dumps(scan(sync=False)))
+		return 0
+	cfg_remotes = load_config()
+	saved_mode = VIEW['mode']
+	REMOTES[:] = opts['remotes'] or cfg_remotes
+	if opts['mode']:
+		VIEW['mode'] = opts['mode']
+	if opts['split']:
+		VIEW['split'] = opts['split']
 	try:
 		w = os.get_terminal_size().columns or 64
 	except OSError:
 		w = 64
-	colored = '--no-color' not in sys.argv and (sys.stdout.isatty() or '--once' not in sys.argv)
-	if '--once' in sys.argv:
+	colored = not opts['no_color'] and (sys.stdout.isatty() or not opts['once'])
+	if opts['once']:
 		scan()
 		time.sleep(0.5)  # second sample, so CPU-based work states are real
 		VIEW.update(limits=True, help=True)
-		print(render(scan(sync=True), w, None, colored))
+		local = scan(sync=True)
+		rmap = {}
+		if VIEW['split'] != 'off' and REMOTES:
+			for rm in REMOTES:
+				poll_remote(rm)
+			with REMOTE_LOCK:
+				rmap = dict(REMOTE_DATA)
+		if VIEW['mode'] == 'graph':
+			print(render_graph(local, rmap, w, None, colored))
+		elif VIEW['split'] != 'off' and REMOTES:
+			print(render_split(local, rmap, w, None, colored))
+		else:
+			print(render(local, w, None, colored))
 		return 0
-	with contextlib.suppress(Exception):
-		VIEW.update({k: bool(v) for k, v in json.loads(CONFIG.read_text()).items() if k in VIEW})
 	if VIEW['limits']:
 		SHOW_LIMITS.set()
+	if VIEW['split'] != 'off' and REMOTES:
+		SHOW_SPLIT.set()
 	fd = sys.stdin.fileno()
 	old = None
 	running = True
@@ -1577,6 +3615,7 @@ def main():
 	signal.signal(signal.SIGTERM, stop)
 	signal.signal(signal.SIGHUP, stop)
 	threading.Thread(target=limits_loop, daemon=True).start()
+	threading.Thread(target=remote_loop, daemon=True).start()
 	up, down = (b'\x1b[A', b'\x1bOA', b'k'), (b'\x1b[B', b'\x1bOB', b'j')
 	try:
 		old = termios.tcgetattr(fd)
@@ -1590,25 +3629,53 @@ def main():
 		sel = None
 		owners = []
 		fit_at = time.monotonic() + 1
-		fitting = '--fit' in sys.argv and os.environ.get('WINDOWID')
+		fitting = bool(opts['fit'] and os.environ.get('WINDOWID'))
+		maximized = False
 		while running:
 			if time.monotonic() >= scan_at:
 				data = scan()
 				scan_at = time.monotonic() + 2
-			pids = [r['pid'] for r in data['rows'] if isinstance(r, dict) and r.get('pid')]
+			flat_now = flatten_tree(data['tree'], active_only=VIEW['active_only'], collapsed=COLLAPSED)
+			pids = []
+			for r in flat_now:
+				if isinstance(r, dict) and not r.get('kind') and r.get('pid') and r['pid'] not in pids:
+					pids.append(r['pid'])
 			if sel not in pids:
 				sel = None
 			try:
 				size = os.get_terminal_size()
 			except OSError:
 				size = os.terminal_size((64, 22))
-			if fitting and time.monotonic() >= fit_at:
-				full = render(data, 110, None, False).split('\n')
-				target = (min(110, max(40, max(visible_len(x) for x in full) + 1)), min(50, len(full)))
-				if target != want and target != (size.columns, size.lines):
-					want = target
-					threading.Thread(target=fit, args=target, daemon=True).start()
-			out = render(data, size.columns, size.lines, colored, sel, owners)
+			split_active = VIEW['split'] != 'off' and bool(REMOTES)
+			if split_active:
+				with REMOTE_LOCK:
+					rmap = dict(REMOTE_DATA)
+			else:
+				rmap = {}
+			if fitting:
+				want_max = VIEW['mode'] == 'graph'
+				if want_max != maximized:
+					maximized = want_max
+					want = None
+					fit_at = time.monotonic() + 0.25
+					threading.Thread(target=set_maximized, args=(maximized,), daemon=True).start()
+				elif not maximized and time.monotonic() >= fit_at:
+					max_w = 136 if split_active and VIEW['split'] == 'side' else 110
+					full = (
+						render_split(data, rmap, max_w, None, False).split('\n')
+						if split_active
+						else render(data, max_w, None, False).split('\n')
+					)
+					target = (min(max_w, max(40, max(visible_len(x) for x in full) + 1)), min(50, len(full)))
+					if target != want and target != (size.columns, size.lines):
+						want = target
+						threading.Thread(target=fit, args=target, daemon=True).start()
+			if VIEW['mode'] == 'graph':
+				out = render_graph(data, rmap, size.columns, size.lines, colored, sel, owners)
+			elif split_active:
+				out = render_split(data, rmap, size.columns, size.lines, colored, sel, owners)
+			else:
+				out = render(data, size.columns, size.lines, colored, sel, owners)
 			if out != prev:
 				# no trailing newline: writing past the last row would scroll the screen
 				sys.stdout.write('\033[H' + '\033[K\n'.join(out.split('\n')) + '\033[K\033[J')
@@ -1645,9 +3712,36 @@ def main():
 					sel = pids[(pids.index(sel) + step) % len(pids)] if sel in pids else pids[0 if step > 0 else -1]
 				elif k in (b'\r', b'\n') and sel:
 					threading.Thread(target=jump_and_hide, args=(sel,), daemon=True).start()
-				elif k in KEYS:
-					VIEW[KEYS[k]] = not VIEW[KEYS[k]]
-					save_view()
+				elif k == b'v':
+					VIEW['mode'] = MODES[(MODES.index(VIEW['mode']) + 1) % len(MODES)]
+					if VIEW['mode'] != 'graph':
+						saved_mode = VIEW['mode']
+						if not opts['mode']:
+							save_view()
+				elif k == b'g':
+					if VIEW['mode'] == 'graph':
+						VIEW['mode'] = saved_mode if saved_mode != 'graph' else 'tree'
+					else:
+						saved_mode = VIEW['mode']
+						VIEW['mode'] = 'graph'
+				elif k == b'\t':
+					FEED_FILTER[0] = FEED_MODES[(FEED_MODES.index(FEED_FILTER[0]) + 1) % len(FEED_MODES)]
+				elif k == b'd':
+					if not REMOTES:
+						NOTE[:] = ['no remotes in config.json', time.time() + 3]
+					else:
+						cur = VIEW['split'] if VIEW['split'] in SPLIT_MODES else 'off'
+						VIEW['split'] = SPLIT_MODES[(SPLIT_MODES.index(cur) + 1) % len(SPLIT_MODES)]
+						if not opts['mode']:
+							save_view()
+						SHOW_SPLIT.set() if VIEW['split'] != 'off' else SHOW_SPLIT.clear()
+				elif k in (b'x', b' ') and sel is not None:
+					nid = f'p:{sel}'
+					COLLAPSED.remove(nid) if nid in COLLAPSED else COLLAPSED.add(nid)
+				elif k in BOOL_KEYS:
+					VIEW[BOOL_KEYS[k]] = not VIEW[BOOL_KEYS[k]]
+					if not opts['mode']:
+						save_view()
 					SHOW_LIMITS.set() if VIEW['limits'] else SHOW_LIMITS.clear()
 	except (OSError, ValueError):
 		pass
@@ -1661,4 +3755,4 @@ def main():
 
 
 if __name__ == '__main__':
-	raise SystemExit(main())
+	sys.exit(main())

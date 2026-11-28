@@ -1,15 +1,18 @@
 #!/bin/sh
-# Installs agent-top and its toggle into ~/.local/bin and binds Super+Z to the popup.
+# Installs agent-top and its toggle into ~/.local/bin and binds Super+Z (popup) and Super+Shift+Z (fullscreen graph).
 set -eu
 cd "$(dirname "$0")"
 mkdir -p "$HOME/.local/bin"
 # cp writes through existing symlinks; install(1) would replace them with plain files.
 cp agent-top agent-top-toggle "$HOME/.local/bin/"
 chmod 755 "$HOME/.local/bin/agent-top" "$HOME/.local/bin/agent-top-toggle"
-# xfconfd caches settings, so the binding goes through xfconf-query rather than the XML file.
-key='/commands/custom/<Super>z'
-xfconf-query -c xfce4-keyboard-shortcuts -p "$key" -s "$HOME/.local/bin/agent-top-toggle" 2>/dev/null \
-    || xfconf-query -c xfce4-keyboard-shortcuts -p "$key" -n -t string -s "$HOME/.local/bin/agent-top-toggle"
-# a running popup keeps its parse cache, so close it; Super+Z starts a fresh one
+# xfconfd caches settings, so the bindings go through xfconf-query rather than the XML file.
+bind_key() {
+    xfconf-query -c xfce4-keyboard-shortcuts -p "$1" -s "$2" 2>/dev/null ||
+        xfconf-query -c xfce4-keyboard-shortcuts -p "$1" -n -t string -s "$2"
+}
+bind_key '/commands/custom/<Super>z' "$HOME/.local/bin/agent-top-toggle"
+bind_key '/commands/custom/<Super><Shift>z' "$HOME/.local/bin/agent-top-toggle --full"
+# a running popup keeps its parse cache, so close it; the shortcuts start fresh ones
 pkill -f "^python3 $HOME/.local/bin/agent-top" || true
-echo 'Installed. Super+Z opens Agent Top.'
+echo 'Installed. Super+Z opens the popup; Super+Shift+Z opens the fullscreen flow graph.'

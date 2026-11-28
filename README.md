@@ -10,7 +10,8 @@ A lightweight terminal TUI and Super+Z popup listing live coding agent and local
 
 - **Deeply nested agent trees** — shows arbitrary nesting depth with `├─`/`└─`/`│ ` connectors across subagents, workflows, and child agent processes across providers (directory subagent trees, thread/conversation subagent graphs, and process trees); collapse/expand subtrees with `x` or `Space`.
 - **Broad agent support (zero setup)** — Claude Code (`C`), Codex (`X`), Copilot CLI (`P`), Cursor Agent (`U`), Antigravity / Gemini CLI (`G`), Mistral Vibe (`V`), OpenCode (`O`), Aider (`D`), local model servers (`L`: Ollama, llama-server, vLLM, mlx_lm, Tabby — shown only while computing), plus Goose, Crush, Amp, Cline, Kimi, Kiro, Qwen, Open Interpreter, Junie and more.
-- **View modes (`v` / `g`)** — switch between `tree` (default detailed hierarchy), `compact` (one line per session), `wide` (aligned column table), and `graph` (fullscreen topology cards, node inspector, and a live sequence diagram with a lifeline per agent, message and spawn arrows between them, and tool calls as dots), plus active-only filter (`f`).
+- **View modes (`v` / `g`)** — switch between `tree` (default detailed hierarchy), `compact` (one line per session), `wide` (aligned column table), and `graph` (fullscreen topology cards, node inspector, and a live sequence diagram with a lifeline per agent, message and spawn arrows between them, tool calls as dots, and each agent's calls, context use and messages under its lifeline), plus active-only filter (`f`). `e` switches the graph cards to a detailed style with the provider, folder, cached tokens and a fuller inspector.
+- **Live model readout** — a Claude session shows its model from the moment it starts (settings, then each request), not only after the first reply.
 - **Model weight classes** — champion models (Fable, Mythos) wear a gold badge while they work, heavyweights (Opus, `-pro`, ultra) show in bold.
 - **Multi-host double view (`d` / `--remote` / `--split`)** — watch this machine alongside remote SSH hosts via `agent-top --json`; `d` cycles `off` → `stack` (hosts stacked vertically) → `side` (side-by-side when wide), displaying each remote's own hostname.
 - **Plan limits on demand (`s`)** — Claude, Codex, and Copilot quota usage and reset timers.
@@ -42,6 +43,7 @@ agent-top --selftest                           # run self-tests
 | ---------------- | ----------------------------------------- |
 | v                | cycle view mode (tree/compact/wide/graph) |
 | g                | toggle fullscreen flow & comms graph      |
+| e                | graph card style (classic / detailed)     |
 | Tab              | filter flow diagram (all/comms/selected)  |
 | f                | toggle active-only filter                 |
 | d                | cycle multi-host split (off/stack/side)   |

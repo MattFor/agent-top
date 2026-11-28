@@ -494,7 +494,7 @@ def token_sum(path):
 				for b in blocks:
 					if b.get('type') in ('tool_use', 'server_tool_use'):
 						ev = classify_tool_event(b.get('name'), b.get('input'), ts)
-						push_event(events, dict(ev, out=vals['out'], ctx=vals['ctx']))
+						push_event(events, dict(ev, tin=vals['in'], out=vals['out'], ctx=vals['ctx']))
 				if blocks:
 					st['doing'] = block_brief(blocks[-1])
 			except Exception:
@@ -1734,7 +1734,13 @@ def scan(sync=False):
 
 	all_events = []
 
-	def tag_events(raw_events, src, pid, nid):
+	shown_logs = set()
+
+	def tag_events(raw_events, src, pid, nid, log=None):
+		# a session resumed in two terminals shares one transcript: its calls go into the flow once
+		twin = log is not None and log in shown_logs
+		if log is not None:
+			shown_logs.add(log)
 		tagged = []
 		for ev in raw_events or ():
 			item = {
@@ -1746,11 +1752,13 @@ def scan(sync=False):
 				'pid': pid,
 				'nid': nid,
 				'host': HOST,
+				'tin': ev.get('tin'),
 				'out': ev.get('out'),
 				'ctx': ev.get('ctx'),
 			}
 			tagged.append(item)
-			all_events.append(item)
+			if not twin:
+				all_events.append(item)
 		return tagged[-16:]
 
 	def agy_inbox_events(a, dst_label):
@@ -1833,7 +1841,9 @@ def scan(sync=False):
 				kids.append(built)
 		top_txt = topic(a)
 		ev_src = oneline(a['name'] or top_txt or a['letter'], 20)
-		ev_list = tag_events(t.get('events'), ev_src, a['pid'], f'p:{a["pid"]}')
+		ev_list = tag_events(
+			t.get('events'), ev_src, a['pid'], f'p:{a["pid"]}', a.get('session_id') or a.get('rollout')
+		)
 		inbox = agy_inbox_events(a, ev_src)
 		if inbox:
 			all_events.extend(inbox)
@@ -2349,15 +2359,19 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None):
 				if room >= 3 and kind in ('tool', 'wait'):
 					step = (e.get('ts') or 0.0) - prev if prev and e.get('ts') else 0.0
 					win = (nodes.get(s) or {}).get('tok_win')
-					parts = [
-						(txt.split(':')[0] if kind == 'tool' else 'wait') + (f' {dur(step)}' if step >= 1 else ''),
-						f'{fmt(e["out"])} out' if e.get('out') else '',
-						f'ctx {min(100, int(100 * e["ctx"] / win))}%' if e.get('ctx') and win else '',
-					]
-					tag = parts[0][:room]
-					for part in parts[1:]:  # whole items only
-						if part and len(tag) + 3 + len(part) <= room:
-							tag += ' · ' + part
+					fi, fo = fmt(e.get('tin') or 0), fmt(e.get('out') or 0)
+					full, short = (f'in {fi} out {fo}', f'{fi}/{fo}') if e.get('tin') else (f'out {fo}', f'out {fo}')
+					if not e.get('out'):
+						full = short = ''
+					ctx = f'ctx {min(100, int(100 * e["ctx"] / win))}%' if e.get('ctx') and win else ''
+					took = dur(step) if step >= 1 else ''
+					named = ' '.join(x for x in (txt.split(':')[0] if kind == 'tool' else 'wait', took) if x)
+					# richest form that fits; the tool goes first when space is short, its call text is on the right
+					forms = ((named, full, ctx), (named, full), (named, short), (took, short), (named,), (took,))
+					tag = next(
+						(t for t in (' · '.join(x for x in f if x) for f in forms) if t and len(t) <= room),
+						named[:room],
+					)
 					for j, chh in enumerate(tag):
 						cells[xs + 2 + j], paint[xs + 2 + j] = chh, d + tint.get(s, '')
 		line, cur = '', ''
@@ -2446,7 +2460,9 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 	if VIEW['limits']:
 		foot += [limit_row(*f, colored, now) for f in local_data.get('foot', ())] or [d + 'limits …' + z]
 	if VIEW['help']:
-		flow_key = '● tool call  ─msg─▶ message  ╌spawn╌▶ new agent  ○ wait  dim lane: ended  gold: champion  e cards'
+		flow_key = (
+			'● tool · step time · in/out tokens  ─msg─▶ message  ╌spawn╌▶ new agent  ○ wait  dim lane: ended  e cards'
+		)
 		foot += [d + x + z for x in (*LEGEND, flow_key)]
 	two_pane = width >= 96
 	# cards hold a 36-char topic, model, clock and activity; the rest goes to the flow diagram
@@ -3737,8 +3753,10 @@ def selftest():
 	lf = flow_diagram(life_ev, [('h', [lead])], 70, 10, False, 0)
 	assert lf[1].split() == ['1', 'call', '1', 'call'], lf
 	assert '● Read ' in lf[2] and lf[4].count('Bash') == 1, lf  # tagged beside the dot, never past the last lane
-	steps = [dict(life_ev[0], ts=t9 - 30), dict(life_ev[0], ts=t9 - 18, text='Bash: y', out=1200), life_ev[2]]
-	assert '● Bash 12s · 1.2k out' in flow_diagram(steps, [('h', [lead])], 90, 10, False, 0)[3]
+	steps = [dict(life_ev[0], ts=t9 - 30), dict(life_ev[0], ts=t9 - 18, text='Bash: y', tin=3400, out=1200), life_ev[2]]
+	assert '● Bash 12s · in 3.4k out 1.2k' in flow_diagram(steps, [('h', [lead])], 90, 10, False, 0)[3]
+	assert '● Bash 12s · 3.4k/1.2k' in flow_diagram(steps, [('h', [lead])], 55, 10, False, 0)[3]
+	assert '● 12s · 3.4k/1.2k ' in flow_diagram(steps, [('h', [lead])], 44, 10, False, 0)[3]
 	assert lf[2].count('│') == 0 and '╌' in lf[3] and lf[4].count('│') == 1 and lf[4].count('●') == 1, lf
 	# the alternate card style (e): rounded cards titled in the border, same width and tree rules
 	VIEW['rich'] = True

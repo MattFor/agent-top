@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.0] - 21:17 CET 28-11-2026
+
+### Added
+
+- Fullscreen graph view (`g`, Super+Shift+Z): agent cards, an inspector with the selected agent's recent calls, and a live flow diagram with a lifeline per agent, message and spawn arrows between them, and tool calls as dots tagged with step time and tokens.
+- Claude sessions show their model from the moment they start. The strongest models get a gold badge while they work.
+- With many agents the graph lists one row per agent, the mouse wheel scrolls it, and the flow shows one line per event. `l` keeps the lanes anyway.
+- Headless `claude -p` workers and Vibe sessions are listed.
+
+### Fixed
+
+- Flow arrows always end on the agent they point at, at any window size.
+- Toggles pressed in the fullscreen graph window are saved.
+- Copilot token use is read again.
+- Text in Chinese, Japanese and Korean lines up and truncates correctly.
+- The Super+Z popup stays inside the screen's work area on multi-monitor setups.
+
 ## [0.1.2] - 02:20 CET 17-11-2026
 
 ### Changed
@@ -23,6 +40,7 @@
 
 - Cursor sessions started as `agent` (not `cursor-agent`) are listed.
 
+[0.2.0]: https://github.com/MattFor/agent-top/releases/tag/v0.2.0
 [0.1.2]: https://github.com/MattFor/agent-top/releases/tag/v0.1.2
 [0.1.1]: https://github.com/MattFor/agent-top/releases/tag/v0.1.1
 [0.1.0]: https://github.com/MattFor/agent-top/releases/tag/v0.1.0

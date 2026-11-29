@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The split view leaves out remote hosts with nothing running, and hosts that cannot be reached.
+
 ### Fixed
 
 - Runs on Android in Termux, so a phone can be one of the remote hosts.

@@ -2837,8 +2837,22 @@ def render_remote_pane(name, entry, width, height, colored):
 	return [truncate(x, width) for x in lines]
 
 
+def split_total(local_data, remotes_map, names):
+	"""Counts of this host plus every reachable remote shown, and how many hosts that is."""
+	keys = ('count', 'work', 'wait', 'in', 'out')
+	tot = {k: local_data.get(k) or 0 for k in keys}
+	hosts = 1
+	for n in names:
+		e = remotes_map.get(n) or {}
+		if e.get('status') == 'ok':
+			hosts += 1
+			for k in keys:
+				tot[k] += (e.get('data') or {}).get(k) or 0
+	return tot, hosts
+
+
 def render_split(local_data, remotes_map, width, height=None, colored=True, sel=None, owners=None, layout=None):
-	"""Render local host above (stack) or alongside (side) configured remote hosts."""
+	"""Render local host above (stack) or alongside (side) configured remote hosts, under one line of totals."""
 	now = time.time()
 	d, z = ('\033[2m', RESET) if colored else ('', '')
 	foot = []
@@ -2846,8 +2860,12 @@ def render_split(local_data, remotes_map, width, height=None, colored=True, sel=
 		foot += [limit_row(*f, colored, now) for f in local_data.get('foot', ())] or [d + 'limits …' + z]
 	if VIEW['help']:
 		foot += [d + x + z for x in LEGEND]
-	room = max(4, height - len(foot)) if height else None
 	remote_names = live_remotes(remotes_map)
+	top = []
+	if remote_names:
+		tot, hosts = split_total(local_data, remotes_map, remote_names)
+		top = [format_head(tot, colored, now, f'{hosts} host' + ('s' * (hosts != 1)), show_hint=False)]
+	room = max(4, height - len(foot) - len(top)) if height else None
 	split_layout = layout or VIEW.get('split') or 'stack'
 	# Side-by-side double view only when explicitly in 'side' mode and terminal is wide enough.
 	if split_layout == 'side' and len(remote_names) == 1 and width >= 80:
@@ -2873,8 +2891,8 @@ def render_split(local_data, remotes_map, width, height=None, colored=True, sel=
 		sep = f' {d}│{z} '
 		merged = [pad_to(a, left_w) + sep + truncate(b, right_w) for a, b in zip(left, right, strict=True)]
 		if owners is not None:
-			owners[:] = local_own
-		return '\n'.join(merged + [truncate(x, width) for x in foot])
+			owners[:] = [None] * len(top) + local_own
+		return '\n'.join([truncate(x, width) for x in top] + merged + [truncate(x, width) for x in foot])
 
 	# Stacked layout: render each host naturally, only capping heights if the combined panes exceed `room`.
 	local_own = []
@@ -2927,8 +2945,8 @@ def render_split(local_data, remotes_map, width, height=None, colored=True, sel=
 		out = out[:room] + [''] * max(0, room - len(out))
 		own = own[:room]
 	if owners is not None:
-		owners[:] = own
-	return '\n'.join(truncate(x, width) for x in out + foot)
+		owners[:] = [None] * len(top) + own
+	return '\n'.join(truncate(x, width) for x in top + out + foot)
 
 
 def run(*cmd):
@@ -3677,13 +3695,18 @@ def selftest():
 	rmap = {'pc': {'status': 'ok', 'data': {**data, 'host': 'pc'}}}
 	stk_default = render_split(data, rmap, 120, 10, False, layout='stack').split('\n')
 	assert len(stk_default) == 10 and any('─' * 10 in ln for ln in stk_default) and '│' not in stk_default[0]
+	assert stk_default[0].startswith(f'2 hosts · {2 * data["count"]} live'), stk_default[0]
 	sbs = render_split(data, rmap, 120, 8, False, layout='side').split('\n')
-	assert len(sbs) == 8 and '│' in sbs[0] and 'laptop' in sbs[0] and 'pc' in sbs[0]
+	assert len(sbs) == 8 and '│' in sbs[1] and 'laptop' in sbs[1] and 'pc' in sbs[1] and sbs[0].startswith('2 hosts')
 	stale = {'pc': {'status': 'offline', 'err': 'timeout', 'data': {**data, 'host': 'pc'}}}
 	stk = render_split(data, stale, 64, 10, False, layout='stack').split('\n')
 	assert any('offline' in ln for ln in stk) and any('─' * 10 in ln for ln in stk)
+	assert stk[0].startswith(f'1 host · {data["count"]} live'), 'an offline host is shown but not counted'
 	empty = {'pc': {'status': 'ok', 'data': {**data, 'count': 0, 'tree': []}}, 'ph': {'status': 'offline'}, 'x': None}
-	assert not any('─' * 10 in ln for ln in render_split(data, empty, 64, 10, False, layout='stack').split('\n'))
+	lone = render_split(data, empty, 64, 10, False, layout='stack').split('\n')
+	assert not any('─' * 10 in ln for ln in lone) and ' host' not in lone[0].split(' · ')[0], (
+		'no totals line without remotes'
+	)
 	VIEW['split'] = 'stack'
 	assert 'laptop + pc' in render_graph(data, rmap, 120, 20, False) and ' + ' not in render_graph(
 		data, empty, 120, 20, False

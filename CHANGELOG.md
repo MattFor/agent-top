@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- The split view opens with one line counting the agents on every host it shows.
+
 ## [0.2.1] - 02:06 CET 29-11-2026
 
 ### Changed

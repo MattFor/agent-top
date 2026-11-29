@@ -30,7 +30,10 @@ HOST = socket.gethostname().split('.')[0] or 'local'
 CACHE = {}
 TOUCHED = set()
 HZ = os.sysconf('SC_CLK_TCK')
-BTIME = int(Path('/proc/stat').read_text().split('btime ')[1].split()[0])
+try:
+	BTIME = int(Path('/proc/stat').read_text().split('btime ')[1].split()[0])
+except OSError:  # Android denies /proc/stat: boot time = now minus our own start offset
+	BTIME = int(time.time() - int(Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19]) / HZ)
 CPU_PREV = {}
 SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 RESET = '\033[0m'
@@ -1937,7 +1940,9 @@ def poll_remote(remote):
 		)
 		if r.returncode == 0 and r.stdout.strip():
 			payload = json.loads(r.stdout)
-			payload.setdefault('host', name)
+			# Android/Termux reports 'localhost': the configured name says more
+			if payload.get('host') in (None, '', 'localhost'):
+				payload['host'] = name
 			with REMOTE_LOCK:
 				REMOTE_DATA[name] = {'status': 'ok', 'data': payload, 'at': time.time()}
 			return
@@ -2673,7 +2678,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 	for hname, hdata, _ in hosts:
 		for ev in hdata.get('events') or ():
 			item = dict(ev)
-			item.setdefault('host', hname)
+			item['host'] = hname
 			merged_ev.append(item)
 	merged_ev.sort(key=lambda e: e.get('ts', 0.0), reverse=True)
 
@@ -3687,6 +3692,8 @@ def selftest():
 	assert len(sbs) == 8 and '│' in sbs[0] and 'laptop' in sbs[0] and 'pc' in sbs[0]
 	stk = render_split(data, {'pc': {'status': 'offline', 'err': 'timeout'}}, 64, 10, False, layout='stack').split('\n')
 	assert any('offline' in ln for ln in stk) and any('─' * 10 in ln for ln in stk)
+	poll_remote({'name': 'phone', 'cmd': ['echo', '{"host": "localhost"}']})
+	assert REMOTE_DATA.pop('phone')['data']['host'] == 'phone'
 	# Fullscreen graph & comms TUI view
 	gdata = {
 		**data,

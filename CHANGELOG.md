@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Runs on Android in Termux, so a phone can be one of the remote hosts.
+- A remote host that calls itself `localhost` is labelled with its configured name.
+
 ## [0.2.0] - 21:17 CET 28-11-2026
 
 ### Added

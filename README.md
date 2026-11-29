@@ -74,6 +74,8 @@ Toggles and optional remote hosts live in `~/.config/agent-top/config.json`:
 }
 ```
 
+A remote that calls itself `localhost` is shown under its `name`. On Android, agent-top runs in Termux; when the agents run inside a proot-distro, point `HOME` at its root in the remote command: `HOME=$PREFIX/var/lib/proot-distro/containers/ubuntu/rootfs/root ~/.local/bin/agent-top --json`.
+
 ## License
 
 MIT, see [LICENSE](LICENSE). By [MattFor](https://github.com/MattFor).

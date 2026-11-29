@@ -7,6 +7,10 @@
 - The split view opens with one line counting the agents on every host it shows.
 - Messages agents send each other through shared-compute show as arrows in the graph, between hosts too.
 
+### Fixed
+
+- A Claude session's model and effort change as soon as `/model` or `/effort` is run, not at its next request.
+
 ## [0.2.1] - 02:06 CET 29-11-2026
 
 ### Changed

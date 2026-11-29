@@ -488,6 +488,12 @@ def token_sum(path):
 					c = (d.get('message') or {}).get('content')
 					if isinstance(c, str) or any(isinstance(x, dict) and x.get('type') == 'text' for x in c or ()):
 						st['ultra'] = False
+					# /model and /effort log their result at once; the next request carries it only after the next prompt
+					said = c if isinstance(c, str) else ''
+					if hit := re.match(r'<local-command-stdout>Set model to `([A-Za-z]+) ([\d.]+)', said):
+						st['model'] = f'claude-{hit[1].lower()}-{hit[2].replace(".", "-")}'
+					elif hit := re.match(r'<local-command-stdout>Set effort level to (\w+)', said):
+						st['effort'] = hit[1]
 				# ultracode opt-in lands as an attachment after its prompt; match the type only, since CLAUDE.md/memory text can mention the word
 				at = str((d.get('attachment') or {}).get('type'))
 				if kind == 'attachment' and (at == 'workflow_keyword_request' or 'ultracode' in at):
@@ -3417,6 +3423,16 @@ def selftest():
 		with tr.open('a') as f:
 			f.write(J({'type': 'assistant', 'message': {'id': 'm-op', 'model': 'claude-opus-5-5', 'usage': {}}}))
 		assert token_sum(tr)['model'] == 'claude-opus-5-5'
+		# switched mid-session: the command's own output shows the new model and effort before the next request
+		with tr.open('a') as f:
+			f.write(
+				J({'type': 'user', 'message': {'content': '<local-command-stdout>Set model to `Sonnet 5.5` and saved'}})
+			)
+		assert (token_sum(tr)['model'], token_sum(tr)['effort']) == ('claude-sonnet-5-5', 'max')
+		with tr.open('a') as f:
+			f.write(J({'type': 'user', 'message': {'content': '<local-command-stdout>Set effort level to low (x)'}}))
+			f.write(J({'type': 'user', 'message': {'content': 'quote: Set model to `Fable 5.2`'}}))
+		assert (token_sum(tr)['model'], token_sum(tr)['effort']) == ('claude-sonnet-5-5', 'low')
 		assert claude_default_model(Path(td), td) is None
 		(Path(td) / "settings.json").write_text(J({"model": "fable"}))
 		assert claude_default_model(Path(td), td) == "fable"

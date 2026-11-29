@@ -9,6 +9,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
 import sqlite3
@@ -57,6 +58,8 @@ SHOW_SPLIT = threading.Event()
 REMOTES = []
 REMOTE_DATA = {}
 REMOTE_LOCK = threading.Lock()
+# shared-compute's recent cross-machine messages and its mesh-wide session list, filled off the UI thread
+MESH = {'traffic': [], 'sessions': []}
 COLLAPSED = set()
 NOTE = ['', 0]
 MODES = ('tree', 'compact', 'wide', 'graph')
@@ -373,6 +376,9 @@ def classify_tool_event(name, args, ts=None):
 	short = str(name or 'tool').split('__')[-1]
 	low = short.lower()
 	ts_val = float(ts) if ts is not None else 0.0
+	cmd = i.get('command') or i.get('cmd') or i.get('CommandLine')
+	cmd = ' '.join(map(str, cmd)) if isinstance(cmd, list) else cmd
+	sent = mesh_send(cmd) if isinstance(cmd, str) and 'shared-compute' in cmd else None
 	if low in SPAWN_TOOLS:
 		dst = (
 			i.get('Role')
@@ -385,10 +391,15 @@ def classify_tool_event(name, args, ts=None):
 		)
 		txt = i.get('description') or i.get('Prompt') or i.get('prompt') or i.get('brief') or i.get('Description') or ''
 		return {'ts': ts_val, 'kind': 'spawn', 'dst': oneline(dst, 24), 'text': oneline(txt, EVENT_TEXT)}
-	if low in MSG_TOOLS:
-		dst = i.get('to') or i.get('recipient') or i.get('Recipient') or i.get('target') or i.get('id') or 'peer'
-		txt = i.get('summary') or i.get('message') or i.get('Message') or i.get('input') or i.get('content') or ''
-		return {'ts': ts_val, 'kind': 'msg', 'dst': oneline(dst, 24), 'text': oneline(txt, EVENT_TEXT)}
+	if sent or low in MSG_TOOLS:
+		dst, txt = sent or (
+			i.get('to') or i.get('recipient') or i.get('Recipient') or i.get('target') or i.get('id') or 'peer',
+			i.get('summary') or i.get('message') or i.get('Message') or i.get('input') or i.get('content') or '',
+		)
+		# shared-compute addresses sessions on any machine: keep the whole target to match them by later
+		mesh = bool(sent) or 'shared-compute' in str(name) or 'shared_compute' in str(name)
+		ev = {'ts': ts_val, 'kind': 'msg', 'dst': oneline(dst, 80 if mesh else 24), 'text': oneline(txt, EVENT_TEXT)}
+		return dict(ev, mesh=True) if mesh else ev
 	if low in WAIT_TOOLS:
 		dst = i.get('id') or i.get('task_id') or i.get('Action') or i.get('action') or ''
 		return {'ts': ts_val, 'kind': 'wait', 'dst': oneline(dst, 24), 'text': oneline(short, 40)}
@@ -397,6 +408,30 @@ def classify_tool_event(name, args, ts=None):
 		raw_arg = next((x for x in str(args or '').splitlines() if x.strip()), '')
 		brief = oneline(f'{short}: {raw_arg}' if raw_arg else short, EVENT_TEXT)
 	return {'ts': ts_val, 'kind': 'tool', 'dst': '', 'text': brief}
+
+
+def mesh_send(cmd):
+	"""(TARGET, TEXT) of a `shared-compute send` shell command, ('reply', TEXT) for --reply; None for anything else."""
+	hit = re.search(r'(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*shared-compute\s+send\s(.*)', cmd, re.DOTALL)
+	if not hit:
+		return None
+	words, lex = [], shlex.shlex(hit[1], posix=True, punctuation_chars=True)
+	lex.whitespace_split = True
+	try:
+		for w in lex:
+			if set(w) <= set('();<>|&'):  # the next command or a redirect
+				if w[0] in '<>' and words and words[-1].isdigit():  # the 2 of 2>&1
+					words.pop()
+				break
+			words.append(w)
+	except ValueError:
+		return None
+	words = [w for w in words if w != '--json']
+	if '--attach' in words:
+		words = words[: words.index('--attach')]
+	if words[:1] == ['--reply']:
+		return ('reply', ' '.join(words[2:])) if len(words) > 2 else None
+	return (words[0], ' '.join(words[1:])) if len(words) > 1 and not words[0].startswith('-') else None
 
 
 def push_event(buf, ev):
@@ -1749,6 +1784,8 @@ def scan(sync=False):
 				'out': ev.get('out'),
 				'ctx': ev.get('ctx'),
 			}
+			if ev.get('mesh'):
+				item['mesh'] = True
 			tagged.append(item)
 			if not twin:
 				all_events.append(item)
@@ -1843,6 +1880,7 @@ def scan(sync=False):
 			ev_list = sorted(ev_list + inbox, key=lambda e: e['ts'])[-16:]
 		return {
 			'nid': f'p:{a["pid"]}',
+			'sid': a.get('session_id'),
 			'pid': a['pid'],
 			'state': a['state'],
 			'letter': a['letter'],
@@ -1879,6 +1917,7 @@ def scan(sync=False):
 		'ts': time.time(),
 		'tree': tree,
 		'events': all_events[:150],
+		'mesh': MESH['traffic'],
 		'rows': ['HEAD'] + (flatten_tree(tree) if tree else ['no live sessions']),
 		'foot': foot,
 		'count': len(agents),
@@ -1955,6 +1994,39 @@ def poll_remote(remote):
 	with REMOTE_LOCK:
 		prev = REMOTE_DATA.get(name) or {}
 		REMOTE_DATA[name] = {'status': 'offline', 'err': msg, 'data': prev.get('data'), 'at': time.time()}
+
+
+def mesh_json(*args):
+	"""A shared-compute read command's JSON list, or None when it is missing or its daemon is down; never starts one."""
+	if not shutil.which('shared-compute'):
+		return None
+	try:
+		r = subprocess.run(
+			['shared-compute', *args, '--json'],
+			stdin=subprocess.DEVNULL,
+			capture_output=True,
+			text=True,
+			timeout=2,
+			check=False,
+			env={**os.environ, 'SHARED_COMPUTE_NO_AUTOSTART': '1'},
+		)
+		out = json.loads(r.stdout) if r.returncode == 0 else None
+	except (OSError, ValueError, subprocess.SubprocessError):
+		return None
+	return out if isinstance(out, list) else None
+
+
+def mesh_poll(sessions=True):
+	MESH['traffic'] = mesh_json('traffic', '--since', '3600') or []
+	if sessions:
+		MESH['sessions'] = mesh_json('sessions', '--all') or []
+
+
+def mesh_loop():
+	while True:
+		if VIEW['mode'] == 'graph':
+			mesh_poll()
+		time.sleep(3)
 
 
 def remote_loop():
@@ -2202,6 +2274,87 @@ def fmt_ts(ts):
 LANE_COLORS = ('\033[36m', '\033[32m', '\033[94m', '\033[37m', '\033[96m', '\033[92m')
 
 
+def mesh_targets(target, sessions, sender=None):
+	"""Ids and labels of the sessions a `shared-compute send` TARGET reaches, matched the way its daemon does."""
+	t = str(target or '').strip()
+	left, at, node = t.rpartition('@')
+	if not at:
+		left, node = node, ''
+	agent, colon, sid = ('', '', '') if left in ('all', '*') else left.partition(':')
+	if not colon:  # a bare word is an agent when one runs under that name, else a session id or name
+		agent, sid = (left, '') if left in {s.get('agent') for s in sessions} else ('', sid or agent)
+	return [
+		(s['id'], f'{s.get("agent")}@{s.get("node")}')
+		for s in sessions
+		if s.get('id')
+		and s['id'] != sender
+		and (not node or s.get('node') == node)
+		and (not agent or s.get('agent') == agent)
+		and (not sid or str(s['id']).startswith(sid) or s.get('name') == sid)
+	]
+
+
+def mesh_flow(hosts, events, sessions):
+	"""Draw shared-compute messages between lanes matched by session id, on any host shown.
+
+	Each message in any host's traffic (deduplicated by id) becomes a msg event from its sender's lane to each
+	delivered session's lane; a transcript send the traffic already holds is dropped, one it does not yet hold
+	points at the sessions its target names. `to` is the target lane, None when that session is not shown."""
+	lane, sid_of = {}, {}
+
+	def walk(n, h, root):
+		sid = n.get('sid') or root
+		if n.get('sid'):
+			lane[str(n['sid'])] = (h, n)
+		sid_of[(h, n.get('nid'))] = sid
+		for ch in n.get('children') or ():
+			walk(ch, h, sid)
+
+	for h, hdata, _ in hosts:
+		for n in hdata.get('tree') or ():
+			walk(n, h, None)
+	msgs = {}
+	for _h, hdata, _ in hosts:
+		for m in hdata.get('mesh') or ():
+			if isinstance(m, dict) and m.get('id'):
+				got = msgs.setdefault(m['id'], dict(m, delivered=[]))
+				got['delivered'] += [x for x in m.get('delivered') or () if x not in got['delivered']]
+
+	def key(sid):
+		h, n = lane[sid]
+		return (h, n.get('nid'))
+
+	out, sent = [], []
+	for m in msgs.values():
+		src = str((m.get('from_session') or {}).get('id') or '')
+		if src not in lane:  # no lifeline to start from
+			continue
+		h, n = lane[src]
+		ts, text = (m.get('ts_ms') or 0) / 1000, oneline(m.get('preview'), EVENT_TEXT)
+		sent.append((src, ts, text[:24]))
+		tg = m.get('target') or {}
+		who = ':'.join(x for x in (tg.get('agent'), tg.get('session')) if x)
+		label = f'{who}@{tg["node"]}' if tg.get('node') else who or 'all'
+		to = [
+			(str(x.get('id')), f'{x.get("agent")}@{x.get("node")}')
+			for x in m['delivered']
+			if isinstance(x, dict) and x.get('id') != src
+		]
+		for sid, lab in to or [('', label)]:
+			ev = {'ts': ts, 'kind': 'msg', 'src': n.get('name') or '?', 'dst': lab, 'text': text, 'host': h}
+			out.append(dict(ev, nid=n.get('nid'), pid=n.get('pid'), to=key(sid) if sid in lane else None))
+	for e in events:
+		if not (e.get('mesh') and e.get('kind') == 'msg'):
+			out.append(e)
+			continue
+		src, ts = sid_of.get((e.get('host'), e.get('nid'))), e.get('ts') or 0.0
+		if any(s == src and abs(t - ts) < 120 and txt == (e.get('text') or '')[:24] for s, t, txt in sent):
+			continue
+		to = mesh_targets(e.get('dst'), sessions, src)
+		out += [dict(e, dst=lab, to=key(sid) if sid in lane else None) for sid, lab in to or [('', e.get('dst'))]]
+	return out
+
+
 def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=False):
 	"""Sequence diagram of the newest events, oldest at top: a lifeline per agent, msg/spawn arrows, tool calls as dots."""
 	y, m, d, b, z = ('\033[33m', '\033[35m', '\033[2m', '\033[1m', RESET) if colored else ('',) * 5
@@ -2228,6 +2381,8 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 
 	def target(e, s):
 		h, dst = e.get('host'), e.get('dst')
+		if 'to' in e:  # a shared-compute message, its lane already matched by session id on any host
+			return e['to'] or (h, '~' + str(dst))
 		if e.get('kind') == 'spawn':
 			# subagents share a type name, so match the spawned child by its whole task, then by name
 			ts, want = e.get('ts') or 0.0, oneline(e.get('text'), 200)
@@ -2250,7 +2405,6 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 		return names.get((h, dst)) or (h, '~' + dst)
 
 	evs = sorted(events, key=lambda e: e.get('ts', 0.0))[-max(1, height - 1) :]
-	multi = len({e.get('host') for e in evs}) > 1
 	rows, used = [], {}
 	for e in evs:
 		h, src = e.get('host'), str(e.get('src') or '?')
@@ -2362,7 +2516,7 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 		cell = f'{d}{tint[k]}{cell}{z}' if cell else ''
 		stats += cell if last else pad_to(cell, lane_w)
 	out = [hdr, stats]
-	if multi:
+	if len({k[0] for k in lanes}) > 1:
 		starts = [k for i, k in enumerate(lanes) if i == 0 or lanes[i - 1][0] != k[0]]
 		ends = [col[k] for k in starts[1:]] + [width - ts_w]
 		out.insert(
@@ -2666,6 +2820,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 			item = dict(ev)
 			item['host'] = hname
 			merged_ev.append(item)
+	merged_ev = mesh_flow(hosts, merged_ev, MESH['sessions'])
 	merged_ev.sort(key=lambda e: e.get('ts', 0.0), reverse=True)
 
 	insp_w = left_w if two_pane else width
@@ -3767,6 +3922,88 @@ def selftest():
 	assert gone[0].split() == ['·', 'root'] and gone[2].endswith('● ╌spawn▶ mid: old job'), gone
 	fresh = [dict(gdeep[0], children=[dict(mid, since=spawn['ts'] + 1)])]
 	assert 'run tests' in flow_diagram([spawn], [('laptop', fresh)], 70, 10, False, 0)[0]
+	# shared-compute: a message crosses hosts from the sender's lane to each delivered session's, matched by id
+	tsc = time.time()
+	sc = {'nid': 'p:10', 'sid': 'aaaa1111', 'state': 'work', 'name': 'lead', 'since': tsc - 99, 'children': []}
+	sc_kid = {'nid': 's:aaaa1111:k', 'state': 'work', 'name': 'helper', 'since': tsc - 30, 'children': []}
+	sc_far = {'nid': 'p:20', 'sid': 'bbbb2222', 'state': 'idle', 'name': 'peer', 'since': tsc - 99, 'children': []}
+
+	def sc_msg(ident, src, to, text, ago, **kw):
+		return {
+			'id': ident,
+			'ts_ms': int((tsc - ago) * 1000),
+			'direction': 'out',
+			'from_node': 'n1',
+			'from_session': src and {'node': 'n1', 'agent': 'claude', 'id': src},
+			'target': {'node': 'n2', 'agent': 'claude', 'session': None},
+			'delivered': [{'node': 'n2', 'agent': 'claude', 'id': x} for x in to],
+			'read': [],
+			'preview': text,
+			**kw,
+		}
+
+	green = sc_msg('m1', 'aaaa1111', ['bbbb2222'], 'build is   green', 9)
+	sc_hosts = [
+		(
+			'alpha',
+			{
+				'tree': [dict(sc, children=[sc_kid])],
+				'mesh': [
+					green,
+					sc_msg('m2', 'aaaa1111', ['cccc3333'], 'nobody home', 8),
+					sc_msg('m3', 'dddd4444', ['bbbb2222'], 'from afar', 7),
+					sc_msg('m4', None, ['bbbb2222'], 'from a shell', 6),
+				],
+			},
+			True,
+		),
+		('beta', {'tree': [sc_far], 'mesh': [dict(green, direction='in', delivered=green['delivered'])]}, False),
+	]
+	sc_sessions = [
+		{'node': 'n1', 'agent': 'claude', 'id': 'aaaa1111'},
+		{'node': 'n2', 'agent': 'claude', 'id': 'bbbb2222'},
+	]
+	said = {'kind': 'msg', 'src': 'lead', 'nid': 'p:10', 'host': 'alpha', 'mesh': True}
+	sc_ev = [
+		dict(said, ts=tsc - 10, dst='claude@n2', text='build is green'),  # the transcript side of m1
+		dict(said, ts=tsc - 3, dst='claude@n2', text='tests pass', nid='s:aaaa1111:k'),  # not in the traffic yet
+		dict(said, ts=tsc - 2, dst='a', text='team chat', mesh=None),  # an ordinary message stays as it was
+	]
+	flow_ev = mesh_flow(sc_hosts, sc_ev, sc_sessions)
+	by_text = {}
+	for e in flow_ev:
+		by_text.setdefault(e['text'], []).append(e)
+	assert [e['to'] for e in by_text['build is green']] == [('beta', 'p:20')], 'one arrow, deduplicated across hosts'
+	assert by_text['build is green'][0]['nid'] == 'p:10' and by_text['build is green'][0]['host'] == 'alpha'
+	assert by_text['nobody home'][0]['to'] is None and by_text['nobody home'][0]['dst'] == 'claude@n2'
+	assert 'from afar' not in by_text and 'from a shell' not in by_text, 'no sender lane, no arrow'
+	assert [e['to'] for e in by_text['tests pass']] == [('beta', 'p:20')] and 'to' not in by_text['team chat'][0]
+	sc_trees = [('alpha', [dict(sc, children=[sc_kid])]), ('beta', [sc_far])]
+	sc_fl = flow_diagram(flow_ev, sc_trees, 100, 12, False, 0)
+	assert sc_fl[0].split()[:2] == ['alpha', 'beta'], sc_fl
+	arrow = next(ln for ln in sc_fl if 'build is green' in ln)
+	assert arrow.index('●') < arrow.index('msg') < arrow.index('▶') < arrow.index('build'), sc_fl
+	lost = next(ln for ln in sc_fl if 'nobody home' in ln)
+	assert '─msg▶ claude@n2: nobody home' in lost and lost.count('▶') == 1, 'no arrowhead on a missing lane'
+	assert mesh_flow([('h', {'tree': []}, True)], gev, []) == gev, 'nothing changes without shared-compute'
+	assert mesh_targets('claude:bbbb@n2', sc_sessions) == [('bbbb2222', 'claude@n2')]
+	assert [x for x, _ in mesh_targets('all', sc_sessions, 'aaaa1111')] == ['bbbb2222']
+	assert mesh_targets('@n1', sc_sessions) == [('aaaa1111', 'claude@n1')] and not mesh_targets('reply', sc_sessions)
+	sh = classify_tool_event('Bash', {'command': 'cd /x && shared-compute send claude@n2 "tests  pass" 2>&1'})
+	assert (sh['kind'], sh['dst'], sh['text'], sh['mesh']) == ('msg', 'claude@n2', 'tests pass', True), sh
+	assert classify_tool_event('Bash', {'command': 'shared-compute send --reply m1 thanks'})['dst'] == 'reply'
+	for cmd in ('grep -rn "shared-compute send" src', 'shared-compute send -h', 'shared-compute sessions'):
+		assert classify_tool_event('Bash', {'command': cmd})['kind'] == 'tool', cmd
+	mcp = classify_tool_event('mcp__shared-compute__send_message', {'to': 'claude@n2', 'message': 'hi'})
+	assert mcp['mesh'] and mcp['dst'] == 'claude@n2' and 'mesh' not in classify_tool_event('SendMessage', {'to': 'a'})
+	with tempfile.TemporaryDirectory() as td:
+		path, MESH['traffic'] = os.environ.get('PATH', ''), [green]
+		os.environ['PATH'] = td  # no shared-compute here
+		try:
+			mesh_poll()
+		finally:
+			os.environ['PATH'] = path
+		assert MESH == {'traffic': [], 'sessions': []}, 'a missing command is harmless'
 	# weight classes: champions gold (badge while working), heavyweights bold, the rest plain
 	assert (
 		'48;5;220' in model_style('fable-5-2 xhigh', 'work', True) and model_style('mythos-5-2', 'idle', True) == GOLD
@@ -3979,6 +4216,7 @@ def main():
 		selftest()
 		return 0
 	if opts['json']:
+		mesh_poll(sessions=False)
 		scan()
 		time.sleep(0.25)
 		print(json.dumps(scan(sync=False)))
@@ -3996,6 +4234,7 @@ def main():
 		w = 64
 	colored = not opts['no_color'] and (sys.stdout.isatty() or not opts['once'])
 	if opts['once']:
+		mesh_poll()
 		scan()
 		time.sleep(0.5)  # second sample, so CPU-based work states are real
 		VIEW.update(limits=True, help=True)
@@ -4029,6 +4268,7 @@ def main():
 	signal.signal(signal.SIGHUP, stop)
 	threading.Thread(target=limits_loop, daemon=True).start()
 	threading.Thread(target=remote_loop, daemon=True).start()
+	threading.Thread(target=mesh_loop, daemon=True).start()
 	up, down = (b'\x1b[A', b'\x1bOA', b'k'), (b'\x1b[B', b'\x1bOB', b'j')
 	try:
 		old = termios.tcgetattr(fd)

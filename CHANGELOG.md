@@ -5,6 +5,7 @@
 ### Added
 
 - The split view opens with one line counting the agents on every host it shows.
+- Messages agents send each other through shared-compute show as arrows in the graph, between hosts too.
 
 ## [0.2.1] - 02:06 CET 29-11-2026
 

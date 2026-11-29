@@ -412,7 +412,8 @@ def classify_tool_event(name, args, ts=None):
 
 def mesh_send(cmd):
 	"""(TARGET, TEXT) of a `shared-compute send` shell command, ('reply', TEXT) for --reply; None for anything else."""
-	hit = re.search(r'(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*shared-compute\s+send\s(.*)', cmd, re.DOTALL)
+	# a heredoc's body is data, not a command
+	hit = re.search(r'(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*shared-compute\s+send\s(.*)', cmd.split('<<')[0], re.DOTALL)
 	if not hit:
 		return None
 	words, lex = [], shlex.shlex(hit[1], posix=True, punctuation_chars=True)
@@ -2356,7 +2357,8 @@ def mesh_flow(hosts, events, sessions):
 		src, ts = sid_of.get((e.get('host'), e.get('nid'))), e.get('ts') or 0.0
 		if any(s == src and abs(t - ts) < 120 and txt == (e.get('text') or '')[:24] for s, t, txt in sent):
 			continue
-		to = mesh_targets(e.get('dst'), sessions, src)
+		# only a fresh send waits for its traffic: an old one would point at whoever matches its target now
+		to = mesh_targets(e.get('dst'), sessions, src) if time.time() - ts < 30 else []
 		out += [dict(e, dst=lab, to=key(sid) if sid in lane else None) for sid, lab in to or [('', e.get('dst'))]]
 	return out
 
@@ -2852,7 +2854,8 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		# the node keeps its own last calls: with many agents busy the shared feed's newest 150 can hold none of them
 		own = inspected.get('events') or []
 		seen = {(e.get('ts'), e.get('text')) for e in own}
-		feed = (e for e in merged_ev if e.get('nid') and e.get('nid') == inspected.get('nid'))
+		# a shared-compute message (it has `to`) is already among its sender's own calls
+		feed = (e for e in merged_ev if e.get('nid') and e.get('nid') == inspected.get('nid') and 'to' not in e)
 		mine = sorted(
 			[*own, *(e for e in feed if (e.get('ts'), e.get('text')) not in seen)], key=lambda e: e.get('ts', 0.0)
 		)
@@ -3994,6 +3997,13 @@ def selftest():
 	assert by_text['nobody home'][0]['to'] is None and by_text['nobody home'][0]['dst'] == 'claude@n2'
 	assert 'from afar' not in by_text and 'from a shell' not in by_text, 'no sender lane, no arrow'
 	assert [e['to'] for e in by_text['tests pass']] == [('beta', 'p:20')] and 'to' not in by_text['team chat'][0]
+	stale_ev = mesh_flow(sc_hosts, [dict(said, ts=tsc - 7200, dst='claude@n2', text='old news')], sc_sessions)
+	assert [e['to'] for e in stale_ev if e['text'] == 'old news'] == [None], 'an old send keeps no lane'
+	# the inspector lists a send once, though the traffic holds it too
+	sc_own = dict(said, ts=tsc - 10, dst='claude@n2', text='build is green', pid=10)
+	sc_local = {**gdata, 'host': 'alpha', 'tree': [dict(sc, pid=10, events=[sc_own])], 'events': [sc_own]}
+	insp = render_graph({**sc_local, 'mesh': [green]}, {}, 160, 40, False, sel=10).split('\n')
+	assert sum('build is green' in ln.split(' │ ')[0] for ln in insp) == 1, insp
 	sc_trees = [('alpha', [dict(sc, children=[sc_kid])]), ('beta', [sc_far])]
 	sc_fl = flow_diagram(flow_ev, sc_trees, 100, 12, False, 0)
 	assert sc_fl[0].split()[:2] == ['alpha', 'beta'], sc_fl
@@ -4008,7 +4018,8 @@ def selftest():
 	sh = classify_tool_event('Bash', {'command': 'cd /x && shared-compute send claude@n2 "tests  pass" 2>&1'})
 	assert (sh['kind'], sh['dst'], sh['text'], sh['mesh']) == ('msg', 'claude@n2', 'tests pass', True), sh
 	assert classify_tool_event('Bash', {'command': 'shared-compute send --reply m1 thanks'})['dst'] == 'reply'
-	for cmd in ('grep -rn "shared-compute send" src', 'shared-compute send -h', 'shared-compute sessions'):
+	heredoc = "subst f <<'EOF'\nx && shared-compute send claude@n2 hi\nEOF"
+	for cmd in ('grep -rn "shared-compute send" src', 'shared-compute send -h', 'shared-compute sessions', heredoc):
 		assert classify_tool_event('Bash', {'command': cmd})['kind'] == 'tool', cmd
 	mcp = classify_tool_event('mcp__shared-compute__send_message', {'to': 'claude@n2', 'message': 'hi'})
 	assert mcp['mesh'] and mcp['dst'] == 'claude@n2' and 'mesh' not in classify_tool_event('SendMessage', {'to': 'a'})

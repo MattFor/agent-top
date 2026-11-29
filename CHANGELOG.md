@@ -10,6 +10,7 @@
 ### Fixed
 
 - A Claude session's model and effort change as soon as `/model` or `/effort` is run, not at its next request.
+- The Super+Shift+Z graph window stays off the taskbar, like the Super+Z popup.
 
 ## [0.2.1] - 02:06 CET 29-11-2026
 

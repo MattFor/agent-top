@@ -30,7 +30,9 @@ if [ "$full" -eq 1 ]; then
         [ -n "$id" ] && break
         sleep 0.05
     done
-    [ -n "${id:-}" ] && wmctrl -ia "$id"
+    [ -n "${id:-}" ] || exit 0
+    wmctrl -i -r "$id" -b add,skip_taskbar,skip_pager
+    wmctrl -ia "$id"
     exit 0
 fi
 state="${XDG_STATE_HOME:-$HOME/.local/state}/agent-top"
@@ -57,7 +59,7 @@ for _ in $(seq 40); do
     sleep 0.05
 done
 [ -n "${id:-}" ] || exit 0
-# Super+Z is the only way in, so keep it off the taskbar and pager.
+# The shortcut is the only way in, so keep both windows off the taskbar and pager.
 wmctrl -i -r "$id" -b add,skip_taskbar,skip_pager
 read -r width height < <(xdotool getwindowgeometry --shell "$((id))" | awk -F= '$1=="WIDTH"||$1=="HEIGHT"{printf "%s ",$2}')
 read -r left right top bottom < <(xprop -id "$id" _NET_FRAME_EXTENTS 2>/dev/null | awk -F' = ' 'NF==2{gsub(/,/,"",$2);print $2}')

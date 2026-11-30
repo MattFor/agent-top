@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 22:16 CET 30-11-2026
 
 ### Added
 
@@ -87,6 +87,7 @@
 
 - Cursor sessions started as `agent` (not `cursor-agent`) are listed.
 
+[0.3.0]: https://github.com/MattFor/agent-top/releases/tag/v0.3.0
 [0.2.1]: https://github.com/MattFor/agent-top/releases/tag/v0.2.1
 [0.2.0]: https://github.com/MattFor/agent-top/releases/tag/v0.2.0
 [0.1.2]: https://github.com/MattFor/agent-top/releases/tag/v0.1.2

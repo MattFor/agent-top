@@ -28,6 +28,7 @@
 - A Claude session's model and effort change as soon as `/model` or `/effort` is run, not at its next request.
 - Super+Shift+Z turns the Super+Z popup into the graph instead of opening a second window, and Super+Z turns it back. Pressing the key for the view on screen hides it.
 - `-h` and `--help` print the usage instead of crashing when the output is not a terminal. An unknown option prints the usage instead of starting the TUI.
+- A Mistral Vibe session's tool calls show in the graph's flow and the inspector's recent calls, read from its session journal.
 - The popup's session list scrolls with the selection when it is longer than the window.
 - Short usage checks that other tools run, such as `agy -p /credits`, no longer show up as sessions.
 - An agent started through a wrapper, such as `timeout 1800 claude -p` or the npm `codex exec`, shows as one card instead of two.

@@ -1617,6 +1617,99 @@ def _apply_agy_match(a, root, cid, log, tok):
 		pass
 
 
+def vibe_record_ts(d):
+	"""A wall-clock stamp (seconds) in a Vibe journal record: determinism or projection entry fields, ms epochs."""
+	p = d.get('payload')
+	if not isinstance(p, dict):
+		return None
+	det = p.get('determinism')
+	if isinstance(det, dict):
+		ms = det.get('time_unix_ms')
+		if isinstance(ms, (int, float)) and ms > 1e11:
+			return ms / 1000.0
+	for delta in p.get('delta') or ():
+		ent = delta.get('entry') if isinstance(delta, dict) else None
+		if isinstance(ent, dict):
+			for k in ('createdAt', 'updatedAt'):
+				ms = ent.get(k)
+				if isinstance(ms, (int, float)) and ms > 1e11:
+					return ms / 1000.0
+	return None
+
+
+def vibe_journal_events(sid, base):
+	"""Incremental reader for a Vibe session's journal (unified/<sid>/journal/*.jsonl): tool calls as flow events."""
+	jdir = Path(base) / 'unified' / str(sid) / 'journal'
+	if not jdir.is_dir():
+		return {}
+	key = 'vibej:' + str(jdir)
+	TOUCHED.add(key)
+	try:
+		st = CACHE.get(key)
+		if not st:
+			st = {'files': {}, 'partial': {}, 'events': [], 'prompt': None, 'doing': None, 'ts': 0.0}
+		events = list(st['events'])
+		files = dict(st['files'])
+		partial = dict(st['partial'])
+		ts = st['ts']
+		for jf in sorted(jdir.glob('*.jsonl')):
+			try:
+				size = jf.stat().st_size
+			except OSError:
+				continue
+			off = files.get(jf.name, 0)
+			if size < off:  # truncated or rotated: start the file over
+				off = 0
+				partial.pop(jf.name, None)
+			if size == off:
+				continue
+			with open(jf, 'rb') as f:
+				f.seek(off)
+				chunk = f.read()
+			lines = (partial.get(jf.name, b'') + chunk).split(b'\n')
+			partial[jf.name] = lines.pop()
+			files[jf.name] = off + len(chunk)
+			for raw in lines:
+				try:
+					d = json.loads(raw)
+				except Exception:
+					continue
+				hit = vibe_record_ts(d)
+				if hit:
+					ts = max(ts, hit)
+				p = d.get('payload')
+				if not isinstance(p, dict):
+					continue
+				rtype = d.get('type')
+				if rtype == 'command_reserved' and str(p.get('method') or '').startswith('turn/'):
+					for ent in (p.get('params') or {}).get('entries') or ():
+						for c in (ent or {}).get('content') or ():
+							if isinstance(c, dict) and c.get('type') == 'text':
+								txt = str(c.get('text') or '').strip()
+								if txt:
+									st['prompt'] = st['prompt'] or oneline(txt, 200)
+									st['doing'] = None
+				elif rtype == 'action_intent':
+					req = p.get('request')
+					if isinstance(req, dict) and req.get('type') in ('runtime_builtin_tool_call', 'tool'):
+						call = req.get('call')
+						if isinstance(call, dict) and call.get('name'):
+							name = str(call['name']).split('.')[-1]
+							push_event(events, classify_tool_event(name, call.get('arguments'), ts))
+							args = call.get('arguments')
+							st['doing'] = (
+								block_brief(
+									{'type': 'tool_use', 'name': name, 'input': args if isinstance(args, dict) else {}}
+								)
+								or st['doing']
+							)
+		st.update(files=files, partial=partial, events=events, ts=ts)
+		CACHE[key] = st
+		return {'events': list(events), 'prompt': st['prompt'], 'doing': st['doing']}
+	except (OSError, ValueError):
+		return {}
+
+
 def vibe_usage(sessions, table=None, vibe_dir=None):
 	"""Enrich live Mistral Vibe sessions from active lockfiles + unified .session-index.json; return subagent index."""
 	vibe_rows = [a for a in sessions if a['letter'] == 'V']
@@ -1681,6 +1774,13 @@ def vibe_usage(sessions, table=None, vibe_dir=None):
 			'model': meta.get('active_model'),
 			'effort': meta.get('reasoning_effort'),
 		}
+		jv = vibe_journal_events(sid, base)
+		if jv:
+			tok['events'] = jv['events']
+			if jv.get('doing'):
+				tok['doing'] = jv['doing']
+			if jv.get('prompt') and not tok.get('prompt'):
+				tok['prompt'] = jv['prompt']
 		st_type = str((sess.get('status') or {}).get('type') or 'idle').lower()
 		state = (
 			'idle'
@@ -1728,6 +1828,12 @@ def vibe_usage(sessions, table=None, vibe_dir=None):
 			if info['effort']:
 				a['effort'] = info['effort']
 			a['state'] = info['state']
+		elif sid:
+			# live process whose session is not in the index (yet): its journal still logs
+			jv = vibe_journal_events(sid, base)
+			if jv.get('events'):
+				a['has_transcript'] = True
+				a['tok'] = {'events': jv['events'], 'doing': jv.get('doing'), 'prompt': jv.get('prompt')}
 	return sub_index
 
 
@@ -3956,6 +4062,36 @@ def selftest():
 		assert vsess[0]['model'] == 'mistral-large-4' and vsess[0]['tok']['in'] == 400 and vsess[0]['has_transcript']
 		vd = discover_subagents(vsess[0], {'vibe_subs': vsubs})
 		assert len(vd) == 1 and vd[0]['type'] == 'worker' and vd[0]['state'] == 'work'
+		# a session's journal logs its tool calls as flow events
+		vj = vdir / 'unified' / 'v-root' / 'journal'
+		vj.mkdir(parents=True)
+		(vj / '0000000000000001.jsonl').write_text(
+			J(
+				{
+					'type': 'command_reserved',
+					'payload': {
+						'method': 'turn/start',
+						'params': {'entries': [{'content': [{'type': 'text', 'text': 'fix the logs'}]}]},
+					},
+				}
+			)
+			+ J(
+				{
+					'type': 'action_intent',
+					'payload': {
+						'request': {
+							'type': 'runtime_builtin_tool_call',
+							'call': {'name': 'file_system.bash', 'arguments': {'command': 'ls'}},
+						}
+					},
+				}
+			)
+		)
+		vsess2 = [{'pid': 50, 'letter': 'V', 'tok': {}, 'model': 'vibe-rs', 'state': 'work'}]
+		vibe_usage(vsess2, {50: {'ppid': 1}, 51: {'ppid': 50}}, vdir)
+		evs = vsess2[0]['tok'].get('events') or []
+		assert any(e['kind'] == 'tool' and e['text'] == 'bash: ls' for e in evs), evs
+		assert vsess2[0]['tok'].get('doing') == 'bash: ls' and vsess2[0]['tok'].get('prompt') == 'fix the logs'
 		# Event classifier & Cursor transcript reader
 		assert classify_tool_event('SendMessage', {'to': 'worker-1', 'summary': 'ping'}, 10)['kind'] == 'msg'
 		assert classify_tool_event('invoke_subagent', {'Role': 'Researcher', 'Prompt': 'scan'}, 11)['kind'] == 'spawn'

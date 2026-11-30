@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- A Mistral Vibe session no longer flips to idle while it is still generating: an in-progress journal turn stays busy as long as the session's lockfile process is alive, even when the journal is quiet for minutes.
+
 ## [0.3.1] - 23:32 CET 30-11-2026
 
 ### Fixed

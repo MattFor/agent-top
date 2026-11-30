@@ -1725,15 +1725,16 @@ def vibe_journal_events(sid, base):
 		return {}
 
 
-def vibe_state(info, turn, mtime, now):
-	"""Busy comes from the journal's turn status while it is fresh (120 s); the session index goes stale, so a stale
-	'running' index entry is only believed when no journal turn state exists."""
+def vibe_state(info, turn, mtime, now, alive=False):
+	"""Busy comes from the journal's turn status: an in_progress turn stays busy while the session's lockfile
+	process is alive, even when the journal is quiet during a long generation. The session index goes stale,
+	so a stale 'running' index entry is only believed when no journal turn state exists."""
 	if turn == 'in_progress':
-		return 'work' if now - mtime < 120 else 'idle'
+		return 'work' if alive or now - mtime < 120 else 'idle'
 	if turn == 'completed':
 		return 'idle'
 	st = (info or {}).get('state') or 'idle'
-	if st == 'work' and info and now - (info.get('updated') or 0) > 120:
+	if st == 'work' and not alive and info and now - (info.get('updated') or 0) > 120:
 		return 'idle'
 	return st
 
@@ -1763,6 +1764,8 @@ def vibe_usage(sessions, table=None, vibe_dir=None):
 					cur = pi['ppid'] if pi else 0
 			except Exception:
 				pass
+	# a lockfile whose process (or an ancestor) is still running keeps its session's turn busy
+	alive_sids = {sid for pid, sid in pid_to_sid.items() if pid in table}
 	index_path = base / 'unified/.session-index.json'
 	entries = []
 	try:
@@ -1832,7 +1835,7 @@ def vibe_usage(sessions, table=None, vibe_dir=None):
 		}
 		info['turn'] = jv.get('turn')
 		info['mtime'] = jv.get('mtime') or 0
-		info['state'] = vibe_state(info, info['turn'], info['mtime'], now)
+		info['state'] = vibe_state(info, info['turn'], info['mtime'], now, alive=sid in alive_sids)
 		by_sid[sid] = info
 		if info['parent'] and (info['state'] != 'idle' or (upd_s and now - upd_s < 90)):
 			sub_index.setdefault(str(info['parent']), []).append(
@@ -1865,7 +1868,7 @@ def vibe_usage(sessions, table=None, vibe_dir=None):
 			if jv.get('events') or jv.get('turn'):
 				a['has_transcript'] = True
 				a['tok'] = {'events': jv['events'], 'doing': jv.get('doing'), 'prompt': jv.get('prompt')}
-				a['state'] = vibe_state(None, jv.get('turn'), jv.get('mtime') or 0, time.time())
+				a['state'] = vibe_state(None, jv.get('turn'), jv.get('mtime') or 0, time.time(), alive=sid in alive_sids)
 	return sub_index
 
 
@@ -4135,9 +4138,14 @@ def selftest():
 		old = time.time() - 3600
 		os.utime(vj / '0000000000000001.jsonl', (old, old))
 		del CACHE['vibej:' + str(vj)]
-		vsess3 = [{'pid': 50, 'letter': 'V', 'tok': {}, 'model': 'vibe-rs', 'state': 'idle'}]
+		# a quiet journal during a long generation is still work while the lock's process lives
+		vsess3 = [{'pid': 51, 'letter': 'V', 'tok': {}, 'model': 'vibe-rs', 'state': 'idle'}]
 		vibe_usage(vsess3, {50: {'ppid': 1}, 51: {'ppid': 50}}, vdir)
-		assert vsess3[0]['state'] == 'idle'
+		assert vsess3[0]['state'] == 'work'
+		# the same stale journal with a dead lock process is idle
+		vsess4 = [{'pid': 51, 'letter': 'V', 'tok': {}, 'model': 'vibe-rs', 'state': 'idle'}]
+		vibe_usage(vsess4, {50: {'ppid': 1}}, vdir)
+		assert vsess4[0]['state'] == 'idle'
 		# Event classifier & Cursor transcript reader
 		assert classify_tool_event('SendMessage', {'to': 'worker-1', 'summary': 'ping'}, 10)['kind'] == 'msg'
 		assert classify_tool_event('invoke_subagent', {'Role': 'Researcher', 'Prompt': 'scan'}, 11)['kind'] == 'spawn'

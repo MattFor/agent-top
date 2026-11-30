@@ -1889,6 +1889,13 @@ def nest_agents(agents, table):
 	return roots, children
 
 
+def drop_daemons(agents, table):
+	"""Resident model servers (whatisit's llama-server) count only while computing: a quiet top-level process with no
+	tty is a daemon. A headless agent under a live session is that session's worker and stays."""
+	top = {a['pid'] for a in nest_agents(agents, table)[0]}
+	return [a for a in agents if not (a.get('misc') and not a['tty'] and a['state'] != 'work' and a['pid'] in top)]
+
+
 def scan(sync=False):
 	global LIVE  # noqa: PLW0603 rebinding is atomic for the limits thread; clear+update is not
 	table = read_proc_table()
@@ -1909,11 +1916,7 @@ def scan(sync=False):
 	for p in ENV_CACHE.keys() - table.keys():
 		del ENV_CACHE[p]
 	runners = [a for a in agents if a.get('ollama_runner') and a['state'] == 'work']
-	# resident model servers (ollama runners, whatisit's llama-server) only count while computing; no tty = daemon
-	agents = sorted(
-		(a for a in agents if not a.get('ollama_runner') and (not a.get('misc') or a['tty'] or a['state'] == 'work')),
-		key=lambda a: a['since'],
-	)
+	agents = drop_daemons(sorted((a for a in agents if not a.get('ollama_runner')), key=lambda a: a['since']), table)
 	local = local_lines() if runners else []
 
 	def lnode(m):
@@ -4641,6 +4644,13 @@ def selftest():
 			assert live_misc({9: {'exe': exe, 'ppid': 0, 'tty': 1, 'since': 0, 'comm': exe}}) == [], argv_case
 	finally:
 		globals()['procargs'] = real
+	# A quiet headless worker under a session stays; a quiet top-level daemon goes; a tty or busy process stays.
+	cl = {'pid': 100, 'ppid': 1, 'letter': 'C', 'tty': 1, 'state': 'idle'}
+	worker = {'pid': 102, 'ppid': 101, 'letter': 'G', 'misc': True, 'tty': 0, 'state': 'idle'}
+	daemon = {'pid': 200, 'ppid': 1, 'letter': 'L', 'misc': True, 'tty': 0, 'state': 'idle'}
+	busy = {'pid': 201, 'ppid': 1, 'letter': 'L', 'misc': True, 'tty': 0, 'state': 'work'}
+	shell = {101: {'ppid': 100, 'start': 1}, 102: {'ppid': 101, 'start': 2}, 200: {'ppid': 1, 'start': 3}}
+	assert [a['pid'] for a in drop_daemons([cl, worker, daemon, busy], shell)] == [100, 102, 201]
 	# Process-child and /proc/PID/environ fallback nesting (detached agents launched by Claude)
 	assert proc_environ(-1) == {}
 	real_env = proc_environ

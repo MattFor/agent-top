@@ -28,6 +28,7 @@
 - `-h` and `--help` print the usage instead of crashing when the output is not a terminal. An unknown option prints the usage instead of starting the TUI.
 - The popup's session list scrolls with the selection when it is longer than the window.
 - Short usage checks that other tools run, such as `agy -p /credits`, no longer show up as sessions.
+- Detached agents started by a Claude Code session now nest under that session instead of showing as top-level sessions.
 
 ## [0.2.1] - 02:06 CET 29-11-2026
 

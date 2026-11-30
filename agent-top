@@ -747,13 +747,13 @@ def agy_tokens(path):
 						st['busy'] = False
 				elif kind == 'GENERIC':
 					st['busy'] = True
-					if st.get('pending_role'):
-						content = str(d.get('content') or '')
-						if any(tok in content for tok in ('conversationId', 'conversation_id', 'conversation://')):
-							for cid in UUID_RE.findall(content):
-								if cid != self_cid:
-									children.setdefault(cid, st['pending_role'])
-							st['pending_role'] = None
+					content = str(d.get('content') or '')
+					if any(tok in content for tok in ('conversationId', 'conversation_id', 'conversation://')):
+						# one invoke_subagent reports each child in its own GENERIC: keep the role until the next
+						# PLANNER_RESPONSE so a swarm's children all land, not just the first
+						for cid in UUID_RE.findall(content):
+							if cid != self_cid:
+								children.setdefault(cid, st.get('pending_role') or 'sub')
 			except Exception:
 				pass
 		st['children'] = children
@@ -4137,6 +4137,7 @@ def selftest():
 		brain = Path(td) / 'brain'
 		cid_p = '11111111-1111-1111-1111-111111111111'
 		cid_c = '22222222-2222-2222-2222-222222222222'
+		cid_c2 = '33333333-3333-3333-3333-333333333333'
 		for cid, content in (
 			(
 				cid_p,
@@ -4146,19 +4147,22 @@ def selftest():
 						'tool_calls': [{'name': 'invoke_subagent', 'args': {'Role': 'Researcher'}}],
 					}
 				)
-				+ J({'type': 'GENERIC', 'content': f'Launched conversationId: {cid_c}'}),
+				+ J({'type': 'GENERIC', 'content': f'Created the following subagent: conversationId: {cid_c}'})
+				+ J({'type': 'GENERIC', 'content': f'Created the following subagent: conversationId: {cid_c2}'}),
 			),
 			(
 				cid_c,
 				J({'type': 'USER_INPUT', 'content': 'inspect tree'})
 				+ J({'type': 'PLANNER_RESPONSE', 'model': 'gemini-4', 'input_tokens': 12, 'output_tokens': 3}),
 			),
+			(cid_c2, J({'type': 'USER_INPUT', 'content': 'audit pi'})),
 		):
 			lp = brain / cid / '.system_generated/logs/transcript.jsonl'
 			lp.parent.mkdir(parents=True)
 			lp.write_text(content)
 		agy_subs = discover_subagents({'letter': 'G', 'session_id': cid_p, 'brain_dir': str(brain)})
-		assert len(agy_subs) == 1 and agy_subs[0]['type'] == 'Researcher' and agy_subs[0]['tok']['in'] == 12
+		assert len(agy_subs) == 2 and {s['type'] for s in agy_subs} == {'Researcher'}
+		assert agy_subs[0]['tok']['in'] == 12
 	u = {
 		'limits': [
 			{'group': 'session', 'percent': 34, 'resets_at': '2026-01-01T01:00:00+00:00', 'scope': None},

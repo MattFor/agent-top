@@ -6,6 +6,14 @@
 
 - The split view opens with one line counting the agents on every host it shows.
 - Messages agents send each other through shared-compute show as arrows in the graph, between hosts too.
+- Claude Code advisor calls show in the graph's flow with the model asked, once the advice is back.
+- Each call in the graph's flow has a mark for its kind: shell, read, edit, web, advisor, message, spawn or wait. Tool names are coloured there and in the inspector's recent calls.
+- Edits and writes show the size they wrote beside their tokens.
+- A call that waits on another agent or on you blinks while it runs.
+
+### Changed
+
+- The graph's flow lists the newest events at the top.
 
 ### Fixed
 

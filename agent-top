@@ -267,6 +267,21 @@ def fmt(n):
 	return str(n)
 
 
+def fmt_bytes(n):
+	if n < 1024:
+		return f'{n}B'
+	return f'{n / 1024:.1f}KiB' if n < 1 << 20 else f'{n / (1 << 20):.1f}MiB'
+
+
+def fit_items(items, room):
+	"""Every whole item that fits in ROOM, in order: a cut "ctx 1…" reads as noise."""
+	out = ''
+	for it in items:
+		if it and len(out) + bool(out) + len(it) <= room:
+			out += ' ' * bool(out) + it
+	return out
+
+
 def dur(sec):
 	sec = int(sec)
 	return (
@@ -359,6 +374,7 @@ def block_brief(b, cap=50):
 SPAWN_TOOLS = {'agent', 'task', 'spawn_agent', 'invoke_subagent', 'swarm', 'run_workflow', 'subagent'}
 MSG_TOOLS = {'sendmessage', 'send_message', 'send_input', 'send_mail', 'post_message'}
 WAIT_TOOLS = {'wait', 'wait_agent', 'manage_subagents', 'taskstop', 'close_agent'}
+WRITE_KEYS = ('content', 'new_string', 'new_source', 'file_text', 'CodeContent', 'ReplacementContent')
 MAX_EVENTS = 100
 EVENT_TEXT = 160
 
@@ -379,6 +395,14 @@ def classify_tool_event(name, args, ts=None):
 	cmd = i.get('command') or i.get('cmd') or i.get('CommandLine')
 	cmd = ' '.join(map(str, cmd)) if isinstance(cmd, list) else cmd
 	sent = mesh_send(cmd) if isinstance(cmd, str) and 'shared-compute' in cmd else None
+	if low == 'advisor':  # Claude Code's advisor: a stronger model reviews the session
+		model = i.get('model')
+		return {
+			'ts': ts_val,
+			'kind': 'advise',
+			'dst': '',
+			'text': f'advisor: {model_short(model)}' if model else 'advisor',
+		}
 	if low in SPAWN_TOOLS:
 		dst = (
 			i.get('Role')
@@ -407,7 +431,67 @@ def classify_tool_event(name, args, ts=None):
 	if not brief:
 		raw_arg = next((x for x in str(args or '').splitlines() if x.strip()), '')
 		brief = oneline(f'{short}: {raw_arg}' if raw_arg else short, EVENT_TEXT)
-	return {'ts': ts_val, 'kind': 'tool', 'dst': '', 'text': brief}
+	# how much a write or edit puts in files, shown beside its tokens
+	parts = [*(i.get(k) for k in WRITE_KEYS), *(i.get('edits') or ()), *(i.get('ReplacementChunks') or ())]
+	parts = [p.get('new_string') or p.get('ReplacementContent') if isinstance(p, dict) else p for p in parts]
+	if low == 'apply_patch':
+		parts.append(args if isinstance(args, str) else i.get('input'))
+	wrote = sum(len(p.encode()) for p in parts if isinstance(p, str))
+	ev = {'ts': ts_val, 'kind': 'tool', 'dst': '', 'text': brief}
+	return dict(ev, wrote=wrote) if wrote else ev
+
+
+KIND_MARKS = {'advise': '◆', 'msg': '»', 'spawn': '+', 'wait': '○'}
+TOOL_MARKS = (
+	('@', re.compile(r'web\w*|\w*fetch\w*|search_web|read_url_content|browser\w*', re.IGNORECASE)),
+	(
+		'±',
+		re.compile(
+			r'edit|multiedit|write|notebookedit|apply_patch|str_replace\w*|create|\w*_file_content|'
+			r'(?:edit|write|create)_file|write_to_file|search_replace',
+			re.IGNORECASE,
+		),
+	),
+	('$', re.compile(r'bash\w*|\w*shell\w*|exec_command|run_terminal_cmd|run_command|powershell', re.IGNORECASE)),
+	(
+		'¶',
+		re.compile(
+			r'read|read_file|view|view_file|cat|glob|grep|grep_search|ls|list_dir|find_by_name|'
+			r'codebase_search|file_search|search_files|list_files',
+			re.IGNORECASE,
+		),
+	),
+)
+
+
+MARK_COLORS = {
+	'$': '\033[92m',
+	'¶': '\033[96m',
+	'±': '\033[93m',
+	'@': '\033[94m',
+	'◆': GOLD,
+	'»': '\033[33m',
+	'+': '\033[35m',
+	'○': '\033[33m',
+}
+HOLLOW = {'◆': '◇', '●': '○', '○': '●'}  # the blink's other frame; marks without one blink out
+
+
+def paint_call(e, rest, colored):
+	"""A call's text with its tool name, the keyword, bold in its mark's colour and the rest in REST."""
+	txt = e.get('text') or ''
+	if not colored:
+		return txt
+	name, colon, tail = txt.partition(':') if e.get('kind') in (None, 'tool', 'advise') else ('', '', txt)
+	return f'\033[1m{MARK_COLORS.get(event_mark(e), "")}{name}{RESET}{rest}{colon}{tail}{RESET}'
+
+
+def event_mark(e):
+	"""The timeline's mark for an event: one character per kind, tool calls by family."""
+	if e.get('kind') in KIND_MARKS:
+		return KIND_MARKS[e['kind']]
+	name = (e.get('text') or '').split(':')[0]
+	return next((ch for ch, rx in TOOL_MARKS if rx.fullmatch(name)), '●')
 
 
 def mesh_send(cmd):
@@ -528,7 +612,9 @@ def token_sum(path):
 				blocks = [b for b in m.get('content') or () if isinstance(b, dict)]
 				for b in blocks:
 					if b.get('type') in ('tool_use', 'server_tool_use'):
-						ev = classify_tool_event(b.get('name'), b.get('input'), ts)
+						# the advisor call has no input: the model it asks is on the line
+						args = {'model': d.get('advisorModel')} if b.get('name') == 'advisor' else b.get('input')
+						ev = classify_tool_event(b.get('name'), args, ts)
 						push_event(events, dict(ev, tin=vals['in'], out=vals['out'], ctx=vals['ctx']))
 				if blocks:
 					st['doing'] = block_brief(blocks[-1])
@@ -1790,6 +1876,7 @@ def scan(sync=False):
 				'tin': ev.get('tin'),
 				'out': ev.get('out'),
 				'ctx': ev.get('ctx'),
+				'wrote': ev.get('wrote'),
 			}
 			if ev.get('mesh'):
 				item['mesh'] = True
@@ -2364,7 +2451,7 @@ def mesh_flow(hosts, events, sessions):
 
 
 def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=False):
-	"""Sequence diagram of the newest events, oldest at top: a lifeline per agent, msg/spawn arrows, tool calls as dots."""
+	"""Sequence diagram of the newest events, newest at top: a lifeline per agent, msg/spawn arrows, calls as marks."""
 	y, m, d, b, z = ('\033[33m', '\033[35m', '\033[2m', '\033[1m', RESET) if colored else ('',) * 5
 	nodes, kids, names = {}, {}, {}
 
@@ -2450,16 +2537,33 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 		# an ended spawn's key is its task, already in the text: name its type instead
 		return short(t) if t in nodes or (t and t in srcs) else e.get('dst') or '?'
 
+	newest = {s: i for i, (_e, s, _t) in enumerate(rows)}
+	blink, dots = tick % 4 < 2, ' ' + ('·' * (1 + tick // 3 % 3)).ljust(3)
+
+	def holding(i, e, s):
+		"""Its newest call still runs and waits on another agent or on the user: that mark and text animate."""
+		asks = e.get('kind') in ('advise', 'spawn', 'wait', 'msg') or (e.get('text') or '').startswith(
+			'AskUserQuestion'
+		)
+		return asks and newest.get(s) == i and bool((nodes.get(s) or {}).get('act'))
+
+	def mark_of(e, hold):
+		mk = event_mark(e)
+		return HOLLOW.get(mk, ' ') if hold and not blink else mk
+
 	if not forced and (compact or len(lanes) > cap):
 		# more agents than readable lifelines: one line per event, the agent named in its own colour
 		who_w = max(10, min(24, width // 5))
 		listed, seen = [], {}
-		for e, s, t in rows:
+		for i, (e, s, t) in enumerate(rows):
+			hold = holding(i, e, s)
 			at = e.get('ts') or 0.0
 			prev, seen[s] = seen.get(s), at
 			step = at - prev if prev and at else 0.0
 			stats = [dur(step) if step >= 1 else '']
 			stats += [f'i{fmt(e["tin"])}' if e.get('tin') else '', f'o{fmt(e["out"])}' if e.get('out') else '']
+			stats += [fmt_bytes(e['wrote']) if e.get('wrote') else '']
+			stats = fit_items(stats, 22)
 			kind, txt = e.get('kind'), e.get('text') or ''
 			peer_s = f'{tint.get(t, "")}{peer(t, e)}{z}'
 			body = (
@@ -2469,19 +2573,23 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 				if kind == 'spawn'
 				else f'{y}{txt} {e.get("dst") or ""}{z}'
 				if kind == 'wait'
-				else f'{d}{tint.get(s, "")}{txt}{z}'
-			)
-			who = pad_to(f'{tint.get(s, "")}{b if s == sel else ""}● {short(s)}{z}', who_w)
-			listed.append(
-				truncate(f'{d}{fmt_ts(at)}{z} {who} {d}{pad_to(" ".join(x for x in stats if x), 16)}{z} {body}', width)
-			)
-		return listed[-max(1, height) :]
+				else paint_call(e, GOLD if colored and CHAMPION_RE.search(txt) else y, colored)
+				if kind == 'advise'
+				else paint_call(e, d + tint.get(s, ''), colored)
+			) + (dots if hold else '')
+			who = pad_to(f'{tint.get(s, "")}{b if s == sel else ""}{mark_of(e, hold)} {short(s)}{z}', who_w)
+			listed.append((at, who, stats, body))
+		shown = listed[::-1][: max(1, height)]
+		sw = max((len(x[2]) for x in shown), default=0)  # as wide as the widest stats shown: the rest goes to the call
+		return [
+			truncate(f'{d}{fmt_ts(at)}{z} {who} {d}{pad_to(st, sw)}{z} {body}', width) for at, who, st, body in shown
+		]
 	if len(lanes) > cap:
 		keep = set(sorted(lanes, key=used.get)[-cap:])
 		lanes = [k for k in lanes if k in keep]
 	lane_w = min(30, max(4, (avail - 1) // max(1, len(lanes) - 1)))
 	col = {k: i * lane_w for i, k in enumerate(lanes)}
-	# a lifeline runs only while its agent exists: from its spawn (or the top) to the bottom, or to its last event once ended
+	# a lifeline runs only while its agent exists: from its spawn (or the oldest row) to now, or to its last event once ended
 	t0 = rows[0][0].get('ts', 0.0) if rows else 0.0
 	life = {}
 	for i, (_e, s, t) in enumerate(rows):
@@ -2538,8 +2646,15 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 		for k, x in col.items():
 			if life[k][0] <= i <= life[k][1]:
 				cells[x], paint[x] = '│', d + (tint[k] if k == sel else '')
-		rail = ''.join(f'{p}{ch}{z if p else ""}' for ch, p in zip(cells, paint, strict=True))
+		# wrapped lines sit under the row, on its older side: a lane born at this row has no lifeline there yet
+		older = {x for k, x in col.items() if life[k][0] < i}
+		rail = ''.join(
+			f'{p}{ch}{z if p else ""}' if x in older else ' '
+			for x, (ch, p) in enumerate(zip(cells, paint, strict=True))
+		)
 		kind, txt, dst = e.get('kind'), e.get('text') or '', e.get('dst') or ''
+		hold = holding(i, e, s)
+		mk, tail = mark_of(e, hold), dots if hold else ''
 		xs, xt = col.get(s), col.get(t)
 		if xs is not None and xt is not None and xs != xt:
 			ac, ch, lab = (y, '─', 'msg') if kind == 'msg' else (m, '╌', 'spawn')
@@ -2549,23 +2664,26 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 			if hi - lo - 1 >= len(lab) + 2:
 				x0 = lo + 1 + (hi - lo - 1 - len(lab)) // 2
 				cells[x0 : x0 + len(lab)] = lab
-			cells[xs], paint[xs] = '●', tint[s]
+			cells[xs], paint[xs] = mk, tint[s]
 			cells[xt], paint[xt] = '▶' if xt > xs else '◀', ac
-			note, ncol = txt, ''
+			note, ncol = txt + tail, ''
 		else:
 			who = '' if xs is not None else f'{label(s)}: '
-			if kind == 'tool':
-				mark, note, ncol = ('●', tint.get(s, '')), who + txt, d + tint.get(s, '')
-			elif kind == 'wait':
-				mark, note, ncol = ('○', y), f'{who}{txt} {dst}', y
-			else:
+			if kind == 'wait':
+				mark, note, ncol = (mk, y), f'{who}{txt} {dst}{tail}', y
+			elif kind in ('msg', 'spawn'):
 				arrow = '─msg▶' if kind == 'msg' else '╌spawn▶'
-				mark, note, ncol = ('●', y if kind == 'msg' else m), f'{who}{arrow} {peer(t, e)}: {txt}', ''
+				mark, note, ncol = (mk, y if kind == 'msg' else m), f'{who}{arrow} {peer(t, e)}: {txt}{tail}', ''
+			elif kind == 'advise':
+				adv = GOLD if colored and CHAMPION_RE.search(txt) else y
+				mark, note, ncol = (mk, adv), who + paint_call(e, adv, colored) + tail, ''
+			else:  # a tool call, or a kind a newer remote sends
+				mark, note, ncol = (mk, tint.get(s, '')), who + paint_call(e, d + tint.get(s, ''), colored) + tail, ''
 			if xs is not None:
 				cells[xs], paint[xs] = mark
-				# beside the dot, inside its own lane gap: the tool and how long since this agent's previous step
+				# beside the mark, inside its own lane gap: the tool and how long since this agent's previous step
 				room = lane_w - 3 if xs + lane_w < span else 0
-				if room >= 3 and kind in ('tool', 'wait'):
+				if room >= 3 and kind not in ('msg', 'spawn'):
 					step = (e.get('ts') or 0.0) - prev if prev and e.get('ts') else 0.0
 					win = (nodes.get(s) or {}).get('tok_win')
 					# stats only (the call text on the right names the tool): step time, input, output, context
@@ -2573,13 +2691,11 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 						dur(step) if step >= 1 else '',
 						f'i{fmt(e["tin"])}' if e.get('tin') else '',
 						f'o{fmt(e["out"])}' if e.get('out') else '',
+						fmt_bytes(e['wrote']) if e.get('wrote') else '',
 						f'ctx {min(100, int(100 * e["ctx"] / win))}%' if e.get('ctx') and win else '',
 					]
-					tag = ''
-					for item in stats:  # every whole item that fits
-						if item and len(tag) + bool(tag) + len(item) <= room:
-							tag += ' ' * bool(tag) + item
-					name = txt.split(':')[0] if kind == 'tool' else 'wait'
+					tag = fit_items(stats, room)
+					name = 'wait' if kind == 'wait' else txt.split(':')[0]
 					tag = tag or (name if len(name) <= room else '')
 					for j, chh in enumerate(tag):
 						cells[xs + 2 + j], paint[xs + 2 + j] = chh, d + tint.get(s, '')
@@ -2599,11 +2715,11 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 		blocks.append(blk)
 	room = max(1, height - len(out))
 	body = []
-	for blk in reversed(blocks):
+	for blk in reversed(blocks):  # newest first
 		if body and len(body) + len(blk) > room:
 			break
-		body = blk + body
-	return out + body[-room:]
+		body += blk
+	return out + body[:room]
 
 
 def render_graph(local_data, remotes_map=None, width=120, height=None, colored=True, sel=None, owners=None):
@@ -2872,16 +2988,19 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		for e in mine:
 			at = e.get('ts') or 0.0
 			step, prev = (at - prev if prev and at else 0.0), at
-			stats = ' '.join(
-				x
-				for x in (
+			stats = fit_items(
+				(
 					dur(step) if step >= 1 else '',
 					f'i{fmt(e["tin"])}' if e.get('tin') else '',
 					f'o{fmt(e["out"])}' if e.get('out') else '',
-				)
-				if x
+					fmt_bytes(e['wrote']) if e.get('wrote') else '',
+				),
+				22,
 			)
-			insp_recent.append(f'{d}{fmt_ts(at)} {pad_to(stats, 16)}{z} {e.get("text") or ""}')
+			mk = event_mark(e)
+			mc = MARK_COLORS.get(mk, '') if colored else ''
+			call = paint_call(e, '', colored)
+			insp_recent.append((at, stats, f'{mc}{mk}{z if mc else ""} {call}'))
 		insp_recent.reverse()
 		ev_list = inspected.get('events') or []
 		spawns = sum(1 for e in ev_list if e.get('kind') == 'spawn')
@@ -2896,7 +3015,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 
 	filt = FEED_FILTER[0]
 	if filt == 'comms':
-		merged_ev = [e for e in merged_ev if e.get('kind') in ('spawn', 'msg', 'wait')]
+		merged_ev = [e for e in merged_ev if e.get('kind') in ('spawn', 'msg', 'wait', 'advise')]
 	elif filt == 'selected' and inspected is not None:
 		sel_pid = inspected.get('pid')
 		merged_ev = [e for e in merged_ev if e.get('pid') == sel_pid]
@@ -2922,7 +3041,9 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 			left_lines, left_own = window(left_lines, left_own, max(3, room - len(insp_block)))
 			spare = room - len(left_lines) - len(insp_block)
 			if spare > 1 and insp_recent:
-				insp_block += [f'{d}recent{z}', *insp_recent[: spare - 1]]
+				shown = insp_recent[: spare - 1]
+				sw = max(len(st) for _at, st, _c in shown)  # as wide as the widest stats shown
+				insp_block += [f'{d}recent{z}', *(f'{d}{fmt_ts(at)} {pad_to(st, sw)}{z} {c}' for at, st, c in shown)]
 		left_lines += insp_block
 		left_own += [None] * len(insp_block)
 		right_lines = [feed_hdr, *flow]
@@ -3449,6 +3570,15 @@ def selftest():
 				)
 			)
 		assert token_sum(tr)['model'] is None or token_sum(tr)['model'] != '<synthetic>'
+		# the advisor call, an event of its own naming the model it asks; Claude Code writes it with its result
+		adv = {'type': 'assistant', 'advisorModel': 'claude-fable-5-2', 'timestamp': '2026-01-01T00:01:00Z'}
+		call = {'type': 'server_tool_use', 'id': 'srv1', 'name': 'advisor', 'input': {}}
+		back = {'type': 'advisor_tool_result', 'tool_use_id': 'srv1'}
+		with tr.open('a') as f:
+			for blk in (call, back):
+				f.write(J({**adv, 'message': {'id': 'm-adv', 'model': 'claude-opus-5-5', 'content': [blk]}}))
+		r = token_sum(tr)
+		assert (r['doing'], r['events'][-1]['kind'], r['events'][-1]['text']) == (None, 'advise', 'advisor: fable-5-2')
 		# Antigravity incremental transcript reader
 		agy_f = Path(td) / 'agy.jsonl'
 		agy_f.write_text(
@@ -3927,9 +4057,9 @@ def selftest():
 	gdeep = [dict(deep_tree[0], children=[dict(deep_tree[0]['children'][0], topic='run tests')])]
 	fl = flow_diagram(gev, [('laptop', gdeep)], 70, 10, False, 0)
 	assert len(fl) == 4 and fl[1].split() == ['1', 'msg'], fl
-	assert 'spawn' in fl[2] and '▶' in fl[2] and 'run tests' in fl[2], fl
-	assert 'msg' in fl[3] and '●' in fl[3] and '▶' in fl[3] and 'check lock' in fl[3], fl
-	assert fl[3].index('●') < fl[3].index('▶') and all(visible_len(ln) <= 70 for ln in fl), fl
+	assert 'spawn' in fl[3] and fl[3].index('+') < fl[3].index('▶') and 'run tests' in fl[3], fl  # newest at top
+	assert 'msg' in fl[2] and '»' in fl[2] and '▶' in fl[2] and 'check lock' in fl[2], fl
+	assert fl[2].index('»') < fl[2].index('▶') and all(visible_len(ln) <= 70 for ln in fl), fl
 	# a message addressed by agent id lands on that agent's lane, not on a dim ended-peer lane
 	byid = flow_diagram([{**gev[0], 'dst': 'a'}], [('laptop', gdeep)], 70, 10, False, 0)
 	assert 'msg' in byid[2] and byid[0].split() == ['·', 'root', SPINNER[0], 'run', 'tests'], byid
@@ -3938,7 +4068,7 @@ def selftest():
 	mid = gdeep[0]['children'][0]
 	old = [dict(gdeep[0], children=[dict(mid, since=spawn['ts'] - 900)])]
 	gone = flow_diagram([spawn], [('laptop', old)], 70, 10, False, 0)
-	assert gone[0].split() == ['·', 'root'] and gone[2].endswith('● ╌spawn▶ mid: old job'), gone
+	assert gone[0].split() == ['·', 'root'] and gone[2].endswith('+ ╌spawn▶ mid: old job'), gone
 	fresh = [dict(gdeep[0], children=[dict(mid, since=spawn['ts'] + 1)])]
 	assert 'run tests' in flow_diagram([spawn], [('laptop', fresh)], 70, 10, False, 0)[0]
 	# shared-compute: a message crosses hosts from the sender's lane to each delivered session's, matched by id
@@ -4008,7 +4138,7 @@ def selftest():
 	sc_fl = flow_diagram(flow_ev, sc_trees, 100, 12, False, 0)
 	assert sc_fl[0].split()[:2] == ['alpha', 'beta'], sc_fl
 	arrow = next(ln for ln in sc_fl if 'build is green' in ln)
-	assert arrow.index('●') < arrow.index('msg') < arrow.index('▶') < arrow.index('build'), sc_fl
+	assert arrow.index('»') < arrow.index('msg') < arrow.index('▶') < arrow.index('build'), sc_fl
 	lost = next(ln for ln in sc_fl if 'nobody home' in ln)
 	assert '─msg▶ claude@n2: nobody home' in lost and lost.count('▶') == 1, 'no arrowhead on a missing lane'
 	assert mesh_flow([('h', {'tree': []}, True)], gev, []) == gev, 'nothing changes without shared-compute'
@@ -4059,11 +4189,11 @@ def selftest():
 	]
 	lf = flow_diagram(life_ev, [('h', [lead])], 70, 10, False, 0)
 	assert lf[1].split() == ['1', 'call', '1', 'call'], lf
-	assert '● Read ' in lf[2] and lf[4].count('Bash') == 1, lf  # tagged beside the dot, never past the last lane
+	assert '¶ Read ' in lf[4] and lf[2].count('Bash') == 1, lf  # tagged beside the mark, never past the last lane
 	steps = [dict(life_ev[0], ts=t9 - 30), dict(life_ev[0], ts=t9 - 18, text='Bash: y', tin=3400, out=1200), life_ev[2]]
-	assert '● 12s i3.4k o1.2k ' in flow_diagram(steps, [('h', [lead])], 90, 10, False, 0)[3]
-	assert '● 12s i3.4k ' in flow_diagram(steps, [('h', [lead])], 38, 10, False, 0)[3]
-	assert lf[2].count('│') == 0 and '╌' in lf[3] and lf[4].count('│') == 1 and lf[4].count('●') == 1, lf
+	assert '$ 12s i3.4k o1.2k ' in flow_diagram(steps, [('h', [lead])], 90, 10, False, 0)[3]
+	assert '$ 12s i3.4k ' in flow_diagram(steps, [('h', [lead])], 38, 10, False, 0)[3]
+	assert lf[4].count('│') == 0 and '╌' in lf[3] and lf[2].count('│') == 1 and lf[2].count('$') == 1, lf
 	# a card's second line: the folder when idle, then every stat that fits
 	full_root = dict(deep_tree[0], tok_in=420000, tok_out=154000, tok_cache=13000000, tok_ctx=4e5, tok_win=1e6)
 	card = render_graph({**gdata, 'tree': [dict(full_root, cwd=str(HOME / 'proj'))]}, {}, 200, 30, False, sel=1)
@@ -4082,7 +4212,7 @@ def selftest():
 	GRAPH.update(top=0, sel=None)
 	# many agents: the flow becomes one line per event, by itself when lanes would not stay readable
 	listed = flow_diagram(gev, [('laptop', gdeep)], 120, 10, False, 0, compact=True)
-	assert len(listed) == 2 and '╌spawn▶' in listed[0] and '─msg▶' in listed[1] and '● root' in listed[1], listed
+	assert len(listed) == 2 and '╌spawn▶' in listed[1] and '─msg▶' in listed[0] and '» root' in listed[0], listed
 	busy = [dict(gev[1], ts=t9 - 20 + i, kind='tool', text=f'Bash: {i}', nid=f'n{i}', src=f'a{i}') for i in range(12)]
 	assert all('│' not in ln for ln in flow_diagram(busy, [('laptop', [])], 60, 20, False, 0)), 'auto list'
 	# a long task: the child's topic is cut to 36 characters, the spawn's text is not
@@ -4096,6 +4226,25 @@ def selftest():
 	lanes_fl = flow_diagram(busy, [('laptop', crew)], 60, 20, False, 0)
 	assert any('│' in ln for ln in lanes_fl) and all(visible_len(ln) <= 60 for ln in lanes_fl), lanes_fl
 	assert 'a11' in lanes_fl[0] and 'a0' not in lanes_fl[0], lanes_fl
+	# one narrow character per mark: the lanes index columns by string position
+	marks = [*KIND_MARKS.values(), *(ch for ch, _ in TOOL_MARKS), '●']
+	assert all(len(ch) == 1 and char_width(ch) == 1 for ch in marks) and len(set(marks)) == len(marks), marks
+	names = ('Bash', 'Read', 'Edit', 'WebFetch', 'exec_command', 'apply_patch', 'TodoWrite', 'grep_search')
+	assert [event_mark({'kind': 'tool', 'text': f'{n}: x'}) for n in names] == list('$¶±@$±●¶')
+	adv_fl = flow_diagram(
+		[dict(life_ev[0], kind='advise', text='advisor: fable-5-2')], [('h', [lead])], 70, 9, False, 0
+	)
+	assert adv_fl[2].endswith('◆ advisor: fable-5-2'), adv_fl
+	# a write's size beside its tokens
+	assert classify_tool_event('Write', {'file_path': '/a', 'content': 'x' * 2048})['wrote'] == 2048
+	assert classify_tool_event('MultiEdit', {'edits': [{'new_string': 'ab'}, {'new_string': 'c'}]})['wrote'] == 3
+	assert 'wrote' not in classify_tool_event('Read', {'file_path': '/a'}) and fmt_bytes(2048) == '2.0KiB'
+	# a call still waiting on another agent animates; a tool name stands out in its mark's colour
+	asking = [('h', [dict(lead, act='advisor: fable-5-2')])]
+	adv_ev = [dict(life_ev[0], kind='advise', text='advisor: fable-5-2')]
+	frames = {flow_diagram(adv_ev, asking, 70, 9, False, tk)[2] for tk in range(12)}
+	assert any('◇ advisor' in f for f in frames) and any(f.endswith('···') for f in frames), frames
+	assert '\033[1m\033[92mBash\033[0m' in paint_call({'kind': 'tool', 'text': 'Bash: ls'}, '', True)
 	# every size, listed or forced: nothing wider than the pane, every arrowhead on a lane that has a lifeline
 	kids9 = [dict(kid, nid=f's:1:{i}', topic=f'refresh entry: agent-{i}', since=t9 - 50 + i) for i in range(3)]
 	lead9 = dict(lead, children=kids9)
@@ -4112,7 +4261,7 @@ def selftest():
 			for c, ch in enumerate(ln):
 				if ch in '▶◀' and ln[c - 1 if ch == '▶' else c + 1 : c if ch == '▶' else c + 2] in ('╌', '─'):
 					life = [r[c : c + 1] for r in fl[2:][max(0, i - 1) : i] + fl[2:][i + 1 : i + 2]]
-					assert fl[0][c : c + 1].strip() and ({'│', '●'} & set(life) or i == len(fl) - 3), (w, c, fl)
+					assert fl[0][c : c + 1].strip() and (set('│' + ''.join(marks)) & set(life) or i == 0), (w, c, fl)
 	VIEW['lanes'] = False
 	# the inspector shows the inspected agent's own calls in its spare rows
 	insp = render_graph({**gdata, 'events': gev}, {}, 120, 34, False, sel=1).split('\n')

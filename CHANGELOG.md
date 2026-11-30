@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- A Mistral Vibe session no longer shows as working after it stops: its state now follows the session journal's turn status, not the session index, which goes stale.
+
 ## [0.3.0] - 22:16 CET 30-11-2026
 
 ### Added

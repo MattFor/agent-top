@@ -1647,14 +1647,17 @@ def vibe_journal_events(sid, base):
 	try:
 		st = CACHE.get(key)
 		if not st:
-			st = {'files': {}, 'partial': {}, 'events': [], 'prompt': None, 'doing': None, 'ts': 0.0}
+			st = {'files': {}, 'partial': {}, 'events': [], 'prompt': None, 'doing': None, 'ts': 0.0, 'turn': None}
 		events = list(st['events'])
 		files = dict(st['files'])
 		partial = dict(st['partial'])
 		ts = st['ts']
+		mtime = 0.0
 		for jf in sorted(jdir.glob('*.jsonl')):
 			try:
-				size = jf.stat().st_size
+				stt = jf.stat()
+				size = stt.st_size
+				mtime = max(mtime, stt.st_mtime)
 			except OSError:
 				continue
 			off = files.get(jf.name, 0)
@@ -1703,11 +1706,36 @@ def vibe_journal_events(sid, base):
 								)
 								or st['doing']
 							)
+				elif rtype == 'projection_delta':
+					for delta in p.get('delta') or ():
+						if isinstance(delta, dict) and delta.get('op') == 'set_envelope':
+							lt = (delta.get('state') or {}).get('latestTurn') or {}
+							if lt.get('status'):
+								st['turn'] = str(lt['status'])
 		st.update(files=files, partial=partial, events=events, ts=ts)
 		CACHE[key] = st
-		return {'events': list(events), 'prompt': st['prompt'], 'doing': st['doing']}
+		return {
+			'events': list(events),
+			'prompt': st['prompt'],
+			'doing': st['doing'],
+			'turn': st['turn'],
+			'mtime': mtime,
+		}
 	except (OSError, ValueError):
 		return {}
+
+
+def vibe_state(info, turn, mtime, now):
+	"""Busy comes from the journal's turn status while it is fresh (120 s); the session index goes stale, so a stale
+	'running' index entry is only believed when no journal turn state exists."""
+	if turn == 'in_progress':
+		return 'work' if now - mtime < 120 else 'idle'
+	if turn == 'completed':
+		return 'idle'
+	st = (info or {}).get('state') or 'idle'
+	if st == 'work' and info and now - (info.get('updated') or 0) > 120:
+		return 'idle'
+	return st
 
 
 def vibe_usage(sessions, table=None, vibe_dir=None):
@@ -1802,8 +1830,11 @@ def vibe_usage(sessions, table=None, vibe_dir=None):
 			'since': (sess.get('createdAt') or 0) / 1000.0 or upd_s or now,
 			'updated': upd_s,
 		}
+		info['turn'] = jv.get('turn')
+		info['mtime'] = jv.get('mtime') or 0
+		info['state'] = vibe_state(info, info['turn'], info['mtime'], now)
 		by_sid[sid] = info
-		if info['parent'] and (state != 'idle' or (upd_s and now - upd_s < 90)):
+		if info['parent'] and (info['state'] != 'idle' or (upd_s and now - upd_s < 90)):
 			sub_index.setdefault(str(info['parent']), []).append(
 				{
 					'id': sid,
@@ -1811,7 +1842,7 @@ def vibe_usage(sessions, table=None, vibe_dir=None):
 					'description': info['tok'].get('title') or info['tok'].get('prompt') or '',
 					'since': info['since'],
 					'tok': tok,
-					'state': state,
+					'state': info['state'],
 					'children': [],
 				}
 			)
@@ -1831,9 +1862,10 @@ def vibe_usage(sessions, table=None, vibe_dir=None):
 		elif sid:
 			# live process whose session is not in the index (yet): its journal still logs
 			jv = vibe_journal_events(sid, base)
-			if jv.get('events'):
+			if jv.get('events') or jv.get('turn'):
 				a['has_transcript'] = True
 				a['tok'] = {'events': jv['events'], 'doing': jv.get('doing'), 'prompt': jv.get('prompt')}
+				a['state'] = vibe_state(None, jv.get('turn'), jv.get('mtime') or 0, time.time())
 	return sub_index
 
 
@@ -4086,12 +4118,26 @@ def selftest():
 					},
 				}
 			)
+			+ J(
+				{
+					'type': 'projection_delta',
+					'payload': {'delta': [{'op': 'set_envelope', 'state': {'latestTurn': {'status': 'in_progress'}}}]},
+				}
+			)
 		)
 		vsess2 = [{'pid': 50, 'letter': 'V', 'tok': {}, 'model': 'vibe-rs', 'state': 'work'}]
 		vibe_usage(vsess2, {50: {'ppid': 1}, 51: {'ppid': 50}}, vdir)
 		evs = vsess2[0]['tok'].get('events') or []
 		assert any(e['kind'] == 'tool' and e['text'] == 'bash: ls' for e in evs), evs
 		assert vsess2[0]['tok'].get('doing') == 'bash: ls' and vsess2[0]['tok'].get('prompt') == 'fix the logs'
+		# a turn in progress with a fresh journal means work; the stale index alone does not
+		assert vsess2[0]['state'] == 'work'
+		old = time.time() - 3600
+		os.utime(vj / '0000000000000001.jsonl', (old, old))
+		del CACHE['vibej:' + str(vj)]
+		vsess3 = [{'pid': 50, 'letter': 'V', 'tok': {}, 'model': 'vibe-rs', 'state': 'idle'}]
+		vibe_usage(vsess3, {50: {'ppid': 1}, 51: {'ppid': 50}}, vdir)
+		assert vsess3[0]['state'] == 'idle'
 		# Event classifier & Cursor transcript reader
 		assert classify_tool_event('SendMessage', {'to': 'worker-1', 'summary': 'ping'}, 10)['kind'] == 'msg'
 		assert classify_tool_event('invoke_subagent', {'Role': 'Researcher', 'Prompt': 'scan'}, 11)['kind'] == 'spawn'

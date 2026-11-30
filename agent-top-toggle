@@ -1,21 +1,33 @@
 #!/usr/bin/env bash
 set -u
-full=0
+# One window for both shortcuts: Super+Z wants the popup, Super+Shift+Z (--full) the graph.
+want=popup
 if [ "${1:-}" = "--full" ] || [ "${1:-}" = "-f" ]; then
-    full=1
+    want=graph
 fi
 title='Agent Top'
-[ "$full" -eq 1 ] && title='Agent Top Graph'
 export PATH="$HOME/.local/bin:$PATH"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/agent-top"
+mkdir -p "$state"
 find_window() {
     wmctrl -l | awk -v t="$title" '{ id=$1; $1=$2=$3=""; sub(/^ +/, ""); if ($0==t) { print id; exit } }'
 }
 id=$(find_window)
 active=$(xdotool getactivewindow 2>/dev/null || true)
 if [ -n "$id" ]; then
-    if [ "$active" = "$((id))" ]; then xdotool windowminimize "$((id))"; else wmctrl -ia "$id"; fi
+    # agent-top maximises the window exactly while it shows the graph
+    shown=popup
+    xprop -id "$id" _NET_WM_STATE | grep -q MAXIMIZED_VERT && shown=graph
+    if [ "$shown" = "$want" ] && [ "$active" = "$((id))" ]; then
+        xdotool windowminimize "$((id))"
+    else
+        # agent-top --fit switches its view when this file is written
+        printf '%s\n' "$want" >"$state/mode"
+        wmctrl -ia "$id"
+    fi
     exit 0
 fi
+printf '%s\n' "$want" >"$state/mode"
 eval "$(xdotool getmouselocation --shell 2>/dev/null)"
 read -r mx my mw mh < <(xrandr --listactivemonitors 2>/dev/null | awk -v x="${X:-0}" -v y="${Y:-0}" 'NR>1 { split($3,g,/[\/x+]/); if(x>=g[5]&&x<g[5]+g[1]&&y>=g[6]&&y<g[6]+g[3]){print g[5],g[6],g[1],g[3];exit} }')
 if [ -z "${mw:-}" ]; then
@@ -23,20 +35,6 @@ if [ -z "${mw:-}" ]; then
     mx=0
     my=0
 fi
-if [ "$full" -eq 1 ]; then
-    setsid -f xfce4-terminal --disable-server --title="$title" --hide-menubar --hide-toolbar --hide-scrollbar --geometry="120x36+${mx}+${my}" --maximize -x "$HOME/.local/bin/agent-top" --mode graph
-    for _ in $(seq 40); do
-        id=$(find_window)
-        [ -n "$id" ] && break
-        sleep 0.05
-    done
-    [ -n "${id:-}" ] || exit 0
-    wmctrl -i -r "$id" -b add,skip_taskbar,skip_pager
-    wmctrl -ia "$id"
-    exit 0
-fi
-state="${XDG_STATE_HOME:-$HOME/.local/state}/agent-top"
-mkdir -p "$state"
 # Keep the popup inside the work area when the panel overlaps its monitor.
 work=$(xprop -root _NET_WORKAREA 2>/dev/null | sed -n 's/.*= *\([0-9, ]*\).*/\1/p' | awk -F, '{gsub(/ /,""); if(NF>=4)print $1,$2,$3,$4}')
 read -r wx wy ww wh <<<"$work"
@@ -52,15 +50,23 @@ size_file="$state/popup-size"
 geometry=64x22
 # Cached outer size + frame extents, so the window maps in the corner (xfwm4 offsets --geometry by the extents).
 read -r fw fh cl ct 2>/dev/null <"$size_file" && geometry+="+$((mx + mw - fw - 12 - ${cl:-0}))+$((my + mh - fh - 12 - ${ct:-0}))"
-setsid -f xfce4-terminal --disable-server --title="$title" --hide-menubar --hide-toolbar --hide-scrollbar --geometry="$geometry" -x "$HOME/.local/bin/agent-top" --fit
+# The graph starts maximised; un-maximising later returns it to the corner geometry.
+max=()
+[ "$want" = graph ] && max=(--maximize)
+setsid -f xfce4-terminal --disable-server --title="$title" --hide-menubar --hide-toolbar --hide-scrollbar --geometry="$geometry" "${max[@]}" -x "$HOME/.local/bin/agent-top" --fit
 for _ in $(seq 40); do
     id=$(find_window)
     [ -n "$id" ] && break
     sleep 0.05
 done
 [ -n "${id:-}" ] || exit 0
-# The shortcut is the only way in, so keep both windows off the taskbar and pager.
+# The shortcuts are the only way in, so keep the window off the taskbar and pager.
 wmctrl -i -r "$id" -b add,skip_taskbar,skip_pager
+if [ "$want" = graph ]; then
+    # a maximised window would cache the wrong popup size
+    wmctrl -ia "$id"
+    exit 0
+fi
 read -r width height < <(xdotool getwindowgeometry --shell "$((id))" | awk -F= '$1=="WIDTH"||$1=="HEIGHT"{printf "%s ",$2}')
 read -r left right top bottom < <(xprop -id "$id" _NET_FRAME_EXTENTS 2>/dev/null | awk -F' = ' 'NF==2{gsub(/,/,"",$2);print $2}')
 size="$((width + ${left:-0} + ${right:-0})) $((height + ${top:-0} + ${bottom:-0})) ${left:-0} ${top:-0}"

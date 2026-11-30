@@ -4291,6 +4291,14 @@ def main():
 		nonlocal running
 		running = False
 
+	def flip_graph():
+		nonlocal saved_mode
+		if VIEW['mode'] == 'graph':
+			VIEW['mode'] = saved_mode if saved_mode != 'graph' else 'tree'
+		else:
+			saved_mode = VIEW['mode']
+			VIEW['mode'] = 'graph'
+
 	signal.signal(signal.SIGTERM, stop)
 	signal.signal(signal.SIGHUP, stop)
 	threading.Thread(target=limits_loop, daemon=True).start()
@@ -4311,6 +4319,11 @@ def main():
 		fit_at = time.monotonic() + 1
 		fitting = bool(opts['fit'] and os.environ.get('WINDOWID'))
 		maximized = False
+		# agent-top-toggle writes the wanted view here; each write is one request, so a later `g` still wins
+		mode_file = os.path.join(
+			os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state'), 'agent-top', 'mode'
+		)
+		mode_seen = None
 		while running:
 			if time.monotonic() >= scan_at:
 				data = scan()
@@ -4333,6 +4346,13 @@ def main():
 			else:
 				rmap = {}
 			if fitting:
+				with contextlib.suppress(OSError):
+					stamp = os.stat(mode_file).st_mtime_ns
+					if stamp != mode_seen:
+						mode_seen = stamp
+						with open(mode_file, encoding='utf-8') as f:
+							if (f.read().strip() == 'graph') != (VIEW['mode'] == 'graph'):
+								flip_graph()
 				want_max = VIEW['mode'] == 'graph'
 				if want_max != maximized:
 					maximized = want_max
@@ -4402,11 +4422,7 @@ def main():
 						if not opts['mode']:
 							save_view()
 				elif k == b'g':
-					if VIEW['mode'] == 'graph':
-						VIEW['mode'] = saved_mode if saved_mode != 'graph' else 'tree'
-					else:
-						saved_mode = VIEW['mode']
-						VIEW['mode'] = 'graph'
+					flip_graph()
 				elif k == b'\t':
 					FEED_FILTER[0] = FEED_MODES[(FEED_MODES.index(FEED_FILTER[0]) + 1) % len(FEED_MODES)]
 				elif k == b'd':

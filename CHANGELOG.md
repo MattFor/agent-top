@@ -10,15 +10,24 @@
 - Each call in the graph's flow has a mark for its kind: shell, read, edit, web, advisor, message, spawn or wait. Tool names are coloured there and in the inspector's recent calls.
 - Edits and writes show the size they wrote beside their tokens.
 - A call that waits on another agent or on you blinks while it runs.
+- A click on a session copies its ID for the agent's resume command, or its shared-compute address when it has none. The copy works in X11 terminals, in tmux and over ssh.
+- Subagent cards can be selected by click or keyboard, each with its own inspector and recent calls. In the graph's flow, a subagent's lane is marked and names its parent.
+- The graph's flow and the inspector's recent calls scroll with the wheel or PgUp and PgDn. A scrolled log holds still and says so; End brings both back to live.
 
 ### Changed
 
 - The graph's flow lists the newest events at the top.
+- A double click jumps to a session's terminal. A single click only selects it.
+- The wheel over the graph's cards selects the previous or next one, like `j` and `k`.
+- The inspector's recent calls have the colours of the same calls in the flow.
 
 ### Fixed
 
 - A Claude session's model and effort change as soon as `/model` or `/effort` is run, not at its next request.
 - Super+Shift+Z turns the Super+Z popup into the graph instead of opening a second window, and Super+Z turns it back. Pressing the key for the view on screen hides it.
+- `-h` and `--help` print the usage instead of crashing when the output is not a terminal. An unknown option prints the usage instead of starting the TUI.
+- The popup's session list scrolls with the selection when it is longer than the window.
+- Short usage checks that other tools run, such as `agy -p /credits`, no longer show up as sessions.
 
 ## [0.2.1] - 02:06 CET 29-11-2026
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import base64
 import contextlib
 import datetime
 import functools
@@ -60,18 +61,32 @@ REMOTE_DATA = {}
 REMOTE_LOCK = threading.Lock()
 # shared-compute's recent cross-machine messages and its mesh-wide session list, filled off the UI thread
 MESH = {'traffic': [], 'sessions': []}
+# shared-compute adapter names by agent letter, for the copy fallback when an agent has no session id of its own
+MESH_AGENTS = {'C': 'claude', 'X': 'codex', 'P': 'copilot', 'U': 'cursor', 'G': 'antigravity', 'V': 'vibe'}
 COLLAPSED = set()
 NOTE = ['', 0]
+# session ids a click copied; the UI loop writes them out as OSC 52 so no thread writes into a frame
+CLIP = []
+USAGE = """usage: agent-top [--mode MODE] [--split [stack|side]] [--remote SPEC]... [--no-color] [--fit]
+       agent-top --once | --json | --selftest
+Live coding-agent sessions. MODE is tree, compact, wide or graph.
+In the TUI, ? lists the keys and a click copies a session's ID."""
 MODES = ('tree', 'compact', 'wide', 'graph')
 SPLIT_MODES = ('off', 'stack', 'side')
 FEED_MODES = ('all', 'comms', 'selected')
 FEED_FILTER = ['all']
 # graph agent list: wheel offset, last followed selection, pane width for hit-testing the wheel
 GRAPH = {'top': 0, 'sel': None, 'left_w': 0}
+# the graph's two logs: events skipped from the newest (0 = live), the copy a scrolled log reads, page sizes,
+# the pane PgUp/PgDn scroll, and the screen rows where the inspector and the flow start (for the wheel)
+GRAPH.update(flow_off=0, flow_snap=None, flow_page=10, recent_off=0, recent_snap=None, recent_page=10)
+GRAPH.update(recent_key=None, focus='flow', insp_row=10**9, flow_row=10**9)
+# the same for the clickable list of the other views, which follows the selection
+LIST = {'top': 0, 'sel': None}
 LEGEND = (
 	'C claude X codex P copilot U cursor G agy V vibe O oc D aider',
 	'⠋ work ● wait · idle  L local  A sub  ↻ resets in',
-	'↑↓/click select  ⏎/click jump  x collapse  esc/q quit',
+	'↑↓/click select  ⏎/double-click jump  x collapse  esc/q quit',
 	'v view  g graph  f active  d split  tab feed  t m c a i s l ?',
 )
 VIEW = {
@@ -1372,6 +1387,15 @@ def extract_model_arg(args):
 	return ''
 
 
+def usage_probe(args):
+	"""A one-shot usage check (Local AI Studio's `agy -p /credits`, Cursor's `agent about`), not a session."""
+	rest = args[1:]
+	slash = any(
+		a in ('-p', '--print') and i + 1 < len(rest) and rest[i + 1].startswith('/') for i, a in enumerate(rest)
+	)
+	return slash or 'about' in rest[:2]
+
+
 def live_misc(table, skip_pids=()):
 	out = []
 	self_pid = os.getpid()
@@ -1403,7 +1427,7 @@ def live_misc(table, skip_pids=()):
 			model = args[2] if len(args) > 2 else ''
 		if match is None and len(args) > 1 and os.path.basename(args[0]) == 'ollama' and args[1] == 'runner':
 			match = 'ollama-runner'
-		if match is None:
+		if match is None or usage_probe(args):
 			continue
 		if not model and match in ('llama-server', 'llama-cli', 'vllm', 'aider', 'opencode', 'vibe', 'gemini', 'agy'):
 			m = extract_model_arg(args)
@@ -2148,8 +2172,12 @@ def format_head(data, colored, now, host_label=None, show_hint=True):
 		+ (f" · {y}{data['wait']} wait{z}" if data['wait'] else '')
 		+ f"  {d}in{z} {fmt(data['in'])} {d}out{z} {fmt(data['out'])}"
 		+ (f'{d}{mode_tag}{filt_tag}{z}' if (mode_tag or filt_tag) else '')
-		+ ('' if not show_hint or VIEW['help'] else f'  {d}? keys{z}')
-		+ (f'  {y}{NOTE[0]}{z}' if show_hint and NOTE[1] > now else '')
+		# a note takes the hint's place, so it still fits the 64-column popup
+		+ (
+			f'  {y}{NOTE[0]}{z}'
+			if show_hint and NOTE[1] > now
+			else ('' if not show_hint or VIEW['help'] else f'  {d}? keys{z}')
+		)
 	)
 
 
@@ -2216,14 +2244,14 @@ def render_wide(rows, data, width, colored, sel, now, tick, host_label, show_hin
 			tm = clock(now - row['since']) if row.get('since') else ''
 			parts.append(pad_to(sc + tm + z, t_w))
 		s = ' '.join(parts)
-		if sel is not None and row.get('pid') == sel:
+		if sel is not None and row.get('nid') == sel:
 			s = (
 				('\033[7m' + s.replace(z, z + '\033[7m') + ' ' * max(0, width - visible_len(s)) + z)
 				if colored
 				else '>' + s[1:]
 			)
 		body.append(s)
-		own.append(row.get('pid'))
+		own.append(row.get('nid'))
 	if not any_row:
 		body.append(d + ('no active sessions' if VIEW['active_only'] else 'no live sessions') + z)
 		own.append(None)
@@ -2242,7 +2270,7 @@ def render(
 	include_foot=True,
 	allow_collapse=True,
 ):
-	"""owners, when given, is filled with the agent pid each screen line belongs to (for mouse clicks)."""
+	"""owners, when given, is filled with the node id each screen line belongs to (for mouse clicks)."""
 	now = time.time()
 	tick = int(time.monotonic() * 8)
 	g, y, d, z, mag = ('\033[32m', '\033[1;33m', '\033[2m', RESET, '\033[1;35m') if colored else ('',) * 5
@@ -2264,7 +2292,8 @@ def render(
 		own = []
 		cur = None
 		for row in rows:
-			cur = row.get('pid', cur) if isinstance(row, dict) else None
+			# activity and token lines belong to the card above them
+			cur = (cur if row.get('kind') else row.get('nid')) if isinstance(row, dict) else None
 			if row == 'HEAD':
 				s = format_head(data, colored, now, host_label, show_hint)
 			elif isinstance(row, str):
@@ -2325,7 +2354,7 @@ def render(
 					)
 				else:
 					s = indicator + ' ' + indent + letter + ' ' + name + fixed + desc
-				if sel is not None and row.get('pid') == sel:
+				if sel is not None and row.get('nid') == sel:
 					s = (
 						('\033[7m' + s.replace(z, z + '\033[7m') + ' ' * max(0, width - visible_len(s)) + z)
 						if colored
@@ -2342,13 +2371,47 @@ def render(
 			foot += [d + x + z for x in LEGEND]
 	if height:
 		room = max(0, height - len(foot))
-		if len(body) > room > 1:
+		fixed = 2 if VIEW['mode'] == 'wide' else 1  # the head (and the column titles) stay put
+		if owners is not None and len(body) > room > fixed:
+			# the clickable list scrolls with the selection instead of losing its tail
+			rest, rest_own = list_window(body[fixed:], own[fixed:], room - fixed, sel, LIST, d, z)
+			body, own = [*body[:fixed], *rest], [*own[:fixed], *rest_own]
+		elif len(body) > room > 1:
 			body = [*body[: room - 1], f'{d}… {len(body) - room + 1} more lines (v compact / t a i hide){z}']
 			own = own[: room - 1]
 		body += [''] * (room - len(body))
 	if owners is not None:
 		owners[:] = own
 	return '\n'.join(truncate(s, width) for s in body + foot)
+
+
+def list_window(lines, own, cap, sel, state, d='', z=''):
+	"""The visible slice of a long agent list: follows a new selection, otherwise keeps the wheel's offset."""
+	if len(lines) <= cap:
+		state['top'] = 0
+		return lines, own
+	top = state['top']
+	if sel != state['sel']:
+		at = next((i for i, o in enumerate(own) if o is not None and o == sel), None)
+		if at is not None and not top < at < top + cap - 1:
+			top = at - 1
+		state['sel'] = sel
+	top = max(0, min(top, len(lines) - cap))
+	state['top'] = top
+	below = len(lines) - top - cap
+	lines, own = lines[top : top + cap], own[top : top + cap]
+	if top:
+		lines[0], own[0] = f'{d}  ▲ {top} more above · wheel scrolls{z}', None
+	if below > 0:
+		lines[-1], own[-1] = f'{d}  ▼ {below} more below · wheel scrolls{z}', None
+	return lines, own
+
+
+def wheel_pane(col, line):
+	"""The graph log under the mouse: 'flow', 'recent' (the inspector), or None over the cards."""
+	if col >= GRAPH['left_w'] or line >= GRAPH['flow_row']:
+		return 'flow'
+	return 'recent' if line >= GRAPH['insp_row'] else None
 
 
 def ctx_bar(ctx, window, width=10):
@@ -2450,15 +2513,19 @@ def mesh_flow(hosts, events, sessions):
 	return out
 
 
-def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=False):
-	"""Sequence diagram of the newest events, newest at top: a lifeline per agent, msg/spawn arrows, calls as marks."""
+def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=False, tints=None):
+	"""Sequence diagram of the newest events, newest at top: a lifeline per agent, msg/spawn arrows, calls as marks.
+
+	tints, when given, is filled with each lane's colour, so the inspector can paint its calls the same."""
 	y, m, d, b, z = ('\033[33m', '\033[35m', '\033[2m', '\033[1m', RESET) if colored else ('',) * 5
-	nodes, kids, names = {}, {}, {}
+	nodes, kids, names, parent = {}, {}, {}, {}
 
 	def walk(n, host):
 		k = (host, n.get('nid') or str(id(n)))
 		nodes[k] = n
 		kids[k] = [walk(ch, host) for ch in n.get('children', ())]
+		for ck in kids[k]:
+			parent[ck] = k
 		# SendMessage / send_input address agents by id, the last part of the nid
 		for s in (n.get('name'), n.get('topic'), str(n.get('nid') or '').rsplit(':', 1)[-1]):
 			if s:
@@ -2532,6 +2599,8 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 	for k in lanes:
 		if colored and k in nodes and CHAMPION_RE.search(nodes[k].get('meta') or ''):
 			tint[k] = GOLD
+	if tints is not None:
+		tints.update(tint)
 
 	def peer(t, e):
 		# an ended spawn's key is its task, already in the text: name its type instead
@@ -2609,7 +2678,8 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 		st = (n or {}).get('state')
 		ind = SPINNER[tick % len(SPINNER)] if st == 'work' else ('●' if tick % 4 < 2 else ' ') if st == 'wait' else '·'
 		last = i == len(lanes) - 1
-		cell = truncate(f'{ind} {short(k)}', max(1, width - visible_len(hdr)) if last else lane_w - 1)
+		sub = '└ ' if k in parent else ''  # a subagent: the row below names its parent
+		cell = truncate(f'{ind} {sub}{short(k)}', max(1, width - visible_len(hdr)) if last else lane_w - 1)
 		cell = f'{b if k == sel else ""}{tint[k] if n else d}{cell}{z}'
 		hdr += cell if last else pad_to(cell, lane_w)
 	# under each lifeline's head: what that agent did in this window and how full its context is
@@ -2625,7 +2695,8 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 			bits.append(f'{sent} msg')
 		last = i == len(lanes) - 1
 		room = width - visible_len(stats) if last else lane_w - 1
-		cell = ''
+		# a subagent's parent comes first, cut to leave room for its calls
+		cell = truncate(f'sub of {short(parent[k])}', min(room, 18)) if k in parent else ''
 		for bit in bits:  # whole items or none: a cut "ctx 1…" reads as noise
 			if len(cell) + len(bit) + (3 if cell else 0) <= room:
 				cell += (' · ' if cell else '') + bit
@@ -2755,6 +2826,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		foot += [limit_row(*f, colored, now) for f in local_data.get('foot', ())] or [d + 'limits …' + z]
 	if VIEW['help']:
 		flow_key = '● step time, i/o tokens, ctx  ─msg─▶ message  ╌spawn╌▶ new agent  ○ wait  dim lane: ended'
+		flow_key += '  wheel/PgUp/PgDn scroll a log  End live'
 		foot += [d + x + z for x in (*LEGEND, flow_key)]
 	two_pane = width >= 96
 	# cards hold a 36-char topic, model, clock and activity; the rest goes to the flow diagram
@@ -2774,7 +2846,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 			return
 		if first_node is None:
 			first_node = (node, host_name)
-		if is_local and sel is not None and node.get('pid') == sel and inspected is None:
+		if is_local and sel is not None and node.get('nid') == sel and inspected is None:
 			inspected = node
 			inspected_host = host_name
 		nid = node.get('nid')
@@ -2791,7 +2863,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		)
 		sc = {'work': g, 'wait': y, 'idle': d}.get(state, '') if colored else ''
 		lcol = COLORS.get(letter, '') if colored else ''
-		is_sel = node is inspected  # subagents share their session's pid; highlight one card
+		is_sel = node is inspected
 		champ = colored and state == 'work' and bool(CHAMPION_RE.search(node.get('meta') or ''))
 		# the branch arrow points at the title row; its trunk hangs from the parent's ┬
 		top_pre = '' if is_root else prefix + '│   '
@@ -2855,10 +2927,10 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 			lines.append(f'{cont}{bcol}{vl}{z} {pad_to(body_txt, inner_w)} {bcol}{vl}{z}')
 		stem = fork if kids and not is_collapsed else hbar
 		lines.append(f'{cont}{bcol}{bl}{hbar}{stem}{hbar * max(0, card_w - 4)}{br}{z}')
-		pid_own = node.get('pid') if is_local else None
+		nid_own = nid if is_local else None
 		for ln in lines:
 			left_lines.append(ln)
-			left_own.append(pid_own)
+			left_own.append(nid_own)
 
 		if is_collapsed:
 			return
@@ -2885,7 +2957,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		if is_sel:
 			row = '\033[7m' + row.replace(z, z + '\033[7m') + z if colored else '>' + row[1:]
 		left_lines.append(row)
-		left_own.append(node.get('pid') if is_local else None)
+		left_own.append(node.get('nid') if is_local else None)
 
 	def build_left():
 		nonlocal inspected, inspected_host, first_node
@@ -2915,25 +2987,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		build_left()
 
 	def window(lines, own, cap):
-		"""The visible slice of the agent list: follows a new selection, otherwise keeps the wheel's offset."""
-		if len(lines) <= cap:
-			GRAPH['top'] = 0
-			return lines, own
-		top = GRAPH['top']
-		if sel != GRAPH['sel']:
-			at = next((i for i, o in enumerate(own) if o is not None and o == sel), None)
-			if at is not None and not top < at < top + cap - 1:
-				top = at - 1
-			GRAPH['sel'] = sel
-		top = max(0, min(top, len(lines) - cap))
-		GRAPH['top'] = top
-		below = len(lines) - top - cap
-		lines, own = lines[top : top + cap], own[top : top + cap]
-		if top:
-			lines[0], own[0] = f'{d}  ▲ {top} more above · wheel scrolls{z}', None
-		if below > 0:
-			lines[-1], own[-1] = f'{d}  ▼ {below} more below · wheel scrolls{z}', None
-		return lines, own
+		return list_window(lines, own, cap, sel, GRAPH, d, z)
 
 	if inspected is None and first_node is not None:
 		inspected, inspected_host = first_node
@@ -2997,10 +3051,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 				),
 				22,
 			)
-			mk = event_mark(e)
-			mc = MARK_COLORS.get(mk, '') if colored else ''
-			call = paint_call(e, '', colored)
-			insp_recent.append((at, stats, f'{mc}{mk}{z if mc else ""} {call}'))
+			insp_recent.append((at, stats, e))  # painted once the flow has given each lane its colour
 		insp_recent.reverse()
 		ev_list = inspected.get('events') or []
 		spawns = sum(1 for e in ev_list if e.get('kind') == 'spawn')
@@ -3013,14 +3064,28 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 	else:
 		insp_lines.append(d + 'no live agents to inspect' + z)
 
+	# a scrolled-back log reads the copy taken when it left live, so new events never move it
+	if GRAPH['flow_off'] <= 0:
+		GRAPH.update(flow_off=0, flow_snap=None)
+	elif GRAPH['flow_snap'] is None:
+		GRAPH['flow_snap'] = merged_ev
+	flow_ev = GRAPH['flow_snap'] or merged_ev
 	filt = FEED_FILTER[0]
 	if filt == 'comms':
-		merged_ev = [e for e in merged_ev if e.get('kind') in ('spawn', 'msg', 'wait', 'advise')]
+		flow_ev = [e for e in flow_ev if e.get('kind') in ('spawn', 'msg', 'wait', 'advise')]
 	elif filt == 'selected' and inspected is not None:
-		sel_pid = inspected.get('pid')
-		merged_ev = [e for e in merged_ev if e.get('pid') == sel_pid]
+		if str(inspected.get('nid')).startswith('s:'):  # a subagent: its own calls and those of agents it started
+			keep = {r['nid'] for r in flatten_tree([inspected]) if r.get('nid')}
+			flow_ev = [e for e in flow_ev if e.get('nid') in keep]
+		else:  # a session: its subagents too, which share its pid
+			sel_pid = inspected.get('pid')
+			flow_ev = [e for e in flow_ev if e.get('pid') == sel_pid]
+	if GRAPH['flow_off']:
+		GRAPH['flow_off'] = min(GRAPH['flow_off'], max(1, len(flow_ev) - 1))
+		flow_ev = flow_ev[GRAPH['flow_off'] :]
+	back = f'  {d}scrolled · End: live{z}'
 
-	feed_hdr = f'{b}LIVE FLOW & COMMS{z} {d}[{filt} · Tab]{z}'
+	feed_hdr = f'{b}LIVE FLOW & COMMS{z} {d}[{filt} · Tab]{z}' + (back if GRAPH['flow_off'] else '')
 	room = max(6, height - 1 - len(foot)) if height else None
 	if not room:
 		flow_h = 41
@@ -3028,22 +3093,52 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		flow_h = room - 1
 	else:
 		flow_h = max(2, max(6, room // 2, room - 1 - len(left_lines)) - len(insp_lines) - 2)
-	if merged_ev:
+	GRAPH['flow_page'] = max(1, flow_h - 3)
+	tints = {}
+	sel_key = (inspected_host, inspected.get('nid')) if inspected else None
+	if flow_ev:
 		trees = [(h, hd.get('tree') or []) for h, hd, _ in hosts]
-		sel_key = (inspected_host, inspected.get('nid')) if inspected else None
-		flow = flow_diagram(merged_ev, trees, right_w, flow_h, colored, tick, sel_key, compact=dense)
+		flow = flow_diagram(flow_ev, trees, right_w, flow_h, colored, tick, sel_key, compact=dense, tints=tints)
 	else:
 		flow = [d + ('no inter-agent comms yet' if filt == 'comms' else 'no recent tool/comm events') + z]
+
+	# the inspector's recent calls scroll the same way; another agent inspected brings it back to live
+	if GRAPH['recent_key'] != sel_key or GRAPH['recent_off'] <= 0:
+		GRAPH.update(recent_off=0, recent_snap=None, recent_key=sel_key)
+	elif GRAPH['recent_snap'] is None:
+		GRAPH['recent_snap'] = insp_recent
+	recent = GRAPH['recent_snap'] or insp_recent
+	if GRAPH['recent_off']:
+		GRAPH['recent_off'] = min(GRAPH['recent_off'], max(1, len(recent) - 1))
+		recent = recent[GRAPH['recent_off'] :]
+
+	ya = '\033[33m' if colored else ''  # the flow's yellow, not the head's bold one
+
+	def recent_line(at, st, e, sw):
+		"""One of the inspected agent's calls, in its lane's colour as the flow paints it."""
+		t = tints.get((inspected_host, e.get('nid')), '') or tints.get(sel_key, '')
+		mk, kind = event_mark(e), e.get('kind')
+		if kind == 'advise':
+			call = paint_call(e, GOLD if colored and CHAMPION_RE.search(e.get('text') or '') else ya, colored)
+		elif kind == 'wait':
+			call = f'{ya}{e.get("text") or ""} {e.get("dst") or ""}{z}'
+		else:
+			call = paint_call(e, '' if kind in ('msg', 'spawn') else d + t, colored)
+		mc = t or (MARK_COLORS.get(mk, '') if colored else '')
+		return f'{d}{fmt_ts(at)} {t}{pad_to(st, sw)}{z} {mc}{mk}{z if mc else ""} {call}'
 
 	if two_pane:
 		insp_block = [d + ('─' * left_w) + z, *insp_lines]
 		if room is not None:
 			left_lines, left_own = window(left_lines, left_own, max(3, room - len(insp_block)))
 			spare = room - len(left_lines) - len(insp_block)
-			if spare > 1 and insp_recent:
-				shown = insp_recent[: spare - 1]
-				sw = max(len(st) for _at, st, _c in shown)  # as wide as the widest stats shown
-				insp_block += [f'{d}recent{z}', *(f'{d}{fmt_ts(at)} {pad_to(st, sw)}{z} {c}' for at, st, c in shown)]
+			GRAPH['recent_page'] = max(1, spare - 2)
+			if spare > 1 and recent:
+				shown = recent[: spare - 1]
+				sw = max(len(st) for _at, st, _e in shown)  # as wide as the widest stats shown
+				label = f'{d}recent{z}' + (back if GRAPH['recent_off'] else '')
+				insp_block += [label, *(recent_line(at, st, e, sw) for at, st, e in shown)]
+		GRAPH.update(insp_row=1 + len(left_lines), flow_row=10**9)
 		left_lines += insp_block
 		left_own += [None] * len(insp_block)
 		right_lines = [feed_hdr, *flow]
@@ -3069,6 +3164,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 			right_lines = right_lines[:bot_cap]
 		body = [head, *left_lines, d + ('─' * width) + z, *right_lines]
 		own = [None, *left_own, None, *([None] * len(right_lines))]
+		GRAPH.update(insp_row=10**9, flow_row=2 + len(left_lines) + len(insp_lines) + 1)
 		if room is not None:
 			body = body[: room + 1] + [''] * max(0, room + 1 - len(body))
 			own = own[: room + 1]
@@ -3349,6 +3445,65 @@ def jump_and_hide(pid):
 		NOTE[:] = ['no terminal found', time.time() + 3]
 	elif os.environ.get('WINDOWID'):
 		run('xdotool', 'windowminimize', os.environ['WINDOWID'])
+
+
+def card_session(nodes, nid, session=None):
+	"""The session a card belongs to: the card itself, or the nearest process card above a subagent."""
+	for n in nodes:
+		here = n if str(n.get('nid')).startswith('p:') else session
+		if n.get('nid') == nid:
+			return here
+		if (hit := card_session(n.get('children') or (), nid, here)) is not None:
+			return hit
+	return None
+
+
+def session_ref(node, sessions=(), taken=()):
+	"""What a click copies: the agent's own session id (what its resume takes), else its shared-compute address.
+
+	taken holds the ids other cards already show, so a sibling in the same folder is never named."""
+	if node.get('sid'):
+		return str(node['sid'])
+	agent, pid, cwd = MESH_AGENTS.get(node.get('letter')), node.get('pid'), node.get('cwd')
+	hits = [
+		s
+		for s in sessions
+		if agent
+		and s.get('id')
+		and s['id'] not in taken
+		and s.get('agent') == agent
+		and (s['pid'] == pid if s.get('pid') else cwd and s.get('cwd') == cwd)
+	]
+	return f'{agent}:{str(hits[0]["id"])[:8]}@{hits[0].get("node")}' if len(hits) == 1 else None
+
+
+def osc52(text, tmux=False):
+	"""OSC 52 clipboard write. tmux's set-clipboard takes the plain form; the wrapped one needs allow-passthrough."""
+	seq = f'\033]52;c;{base64.b64encode(text.encode()).decode()}\a'
+	return seq + ('\033Ptmux;' + seq.replace('\033', '\033\033') + '\033\\' if tmux else '')
+
+
+def copy_session(node, taken=()):
+	"""Copy a clicked card's session id: OSC 52 through CLIP (reaches tmux, ssh and Termux), and xclip on a display."""
+	# this node's shared-compute list only: its node name is not the hostname
+	ref = session_ref(node, () if node.get('sid') else mesh_json('sessions') or (), taken)
+	if not ref:
+		NOTE[:] = ['no session id', time.time() + 3]
+		return
+	CLIP.append(ref)
+	NOTE[:] = [f'copied {ref if len(ref) < 20 else ref[:14] + "…"}', time.time() + 3]
+	if os.environ.get('DISPLAY') and shutil.which('xclip'):
+		# xclip stays to own the selection: no pipes for it to hold, own session so a closing terminal spares it
+		with contextlib.suppress(OSError, subprocess.SubprocessError):
+			subprocess.run(
+				['xclip', '-selection', 'clipboard', '-in'],
+				input=ref.encode(),
+				stdout=subprocess.DEVNULL,
+				stderr=subprocess.DEVNULL,
+				start_new_session=True,
+				timeout=3,
+				check=False,
+			)
 
 
 def load_config():
@@ -3918,7 +4073,7 @@ def selftest():
 	col_flat = flatten_tree(deep_tree, collapsed={'p:1'})
 	assert len(col_flat) == 1 and col_flat[0]['hidden_count'] == 3
 	# Render modes: tree, compact, wide + split view
-	sub = {'state': 'idle', 'letter': 'A', 'name': 'Explore', 'desc': 'find x', 'topic': 'find x'}
+	sub = {'nid': 's:8:a', 'state': 'idle', 'letter': 'A', 'name': 'Explore', 'desc': 'find x', 'topic': 'find x'}
 	data = {
 		'host': 'laptop',
 		'rows': [
@@ -3931,6 +4086,7 @@ def selftest():
 				'ultra': True,
 				'since': time.time() - 65,
 				'pid': 7,
+				'nid': 'p:7',
 				'tok_in': 1200,
 				'tok_out': 300,
 			},
@@ -3942,6 +4098,7 @@ def selftest():
 				'meta': 'm',
 				'since': time.time() - 5,
 				'pid': 8,
+				'nid': 'p:8',
 			},
 			sub,
 			{'kind': 'activity', 'text': '  → Bash: x'},
@@ -3958,7 +4115,7 @@ def selftest():
 	assert out[2] == '· C Fix bug m 0:05' and out[3] == '· A find x' and out[4] == '  → Bash: x'
 	saved = dict(VIEW)
 	VIEW.update(topic=False, model=False, clock=False, activity=False, help=True)
-	out = render(data, 64, 10, False, sel=7).split('\n')
+	out = render(data, 64, 10, False, sel='p:7').split('\n')
 	assert (
 		out[1].startswith('> C')
 		and out[2] == '· C sess'
@@ -3966,12 +4123,35 @@ def selftest():
 		and out[4] == ''
 		and out[-1] == LEGEND[-1]
 	)
-	assert visible_len(render(data, 64, None, True, sel=7).split('\n')[1]) == 64
+	assert visible_len(render(data, 64, None, True, sel='p:7').split('\n')[1]) == 64
 	owners = []
 	render(data, 64, 10, False, owners=owners)
-	assert owners == [None, 7, 8, 8]
-	# Compact and wide modes
+	assert owners == [None, 'p:7', 'p:8', 's:8:a']
+	# a subagent row is selectable on its own
+	assert render(data, 64, 10, False, sel='s:8:a').split('\n')[3].startswith('> A')
 	VIEW.update(saved)
+	# a click copies the agent's own session id (what its resume takes), else its shared-compute address
+	uid = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d'
+	mesh = [
+		{'agent': 'cursor', 'id': 'c1d2e3f4-0000', 'node': 'pc', 'cwd': '/w', 'pid': None},
+		{'agent': 'claude', 'id': 'ffffffff-0000', 'node': 'pc', 'cwd': '/w', 'pid': None},
+	]
+	assert session_ref({'sid': uid, 'letter': 'C', 'cwd': '/w'}, mesh) == uid
+	assert session_ref({'letter': 'U', 'pid': 5, 'cwd': '/w'}, mesh) == 'cursor:c1d2e3f4@pc'
+	assert session_ref({'letter': 'U', 'pid': 5, 'cwd': '/x'}, mesh) is None
+	assert session_ref({'letter': 'U', 'pid': 5, 'cwd': '/w'}, [*mesh, {**mesh[0], 'id': 'other'}]) is None
+	assert session_ref({'letter': 'U', 'pid': 5, 'cwd': '/x'}, [{**mesh[0], 'pid': 5}]) == 'cursor:c1d2e3f4@pc'
+	assert session_ref({'letter': 'U', 'pid': 5, 'cwd': '/w'}, [{**mesh[0], 'pid': 6}]) is None
+	assert session_ref({'letter': 'D', 'pid': 5, 'cwd': '/w'}, mesh) is None
+	assert session_ref({'letter': 'U', 'pid': 5, 'cwd': ''}, [{**mesh[0], 'cwd': ''}]) is None
+	assert session_ref({'letter': 'U', 'pid': 5, 'cwd': '/w'}, mesh, {'c1d2e3f4-0000'}) is None
+	assert osc52('id-1') == '\033]52;c;aWQtMQ==\a'
+	assert osc52('id-1', tmux=True) == '\033]52;c;aWQtMQ==\a\033Ptmux;\033\033]52;c;aWQtMQ==\a\033\\'
+	NOTE[:] = ['copied 0a1b2c3d-4e5f-…', time.time() + 3]
+	head = render(data, 64, 10, False).split('\n')[0]
+	assert head.endswith('copied 0a1b2c3d-4e5f-…') and '? keys' not in head, head
+	NOTE[:] = ['', 0]
+	# Compact and wide modes
 	VIEW['mode'] = 'compact'
 	cout = render(data, 80, 8, False).split('\n')
 	assert all('→ Bash: x' not in ln for ln in cout) and '1.2k/300' in cout[1]
@@ -4044,7 +4224,7 @@ def selftest():
 		],
 	}
 	gowners = []
-	gout = render_graph(gdata, {}, 120, 34, False, sel=1, owners=gowners).split('\n')
+	gout = render_graph(gdata, {}, 120, 34, False, sel='p:1', owners=gowners).split('\n')
 	assert (
 		len(gout) == 34
 		and len(gowners) == 34
@@ -4053,16 +4233,95 @@ def selftest():
 		and any('┌' in ln or '┏' in ln for ln in gout)
 	)
 	# root → mid message arrow and root ╌spawn╌▶ leaf matched by its task, one lifeline per agent
+	# a subagent card is selectable: its own lines, highlight and inspector
+	sub_own = []
+	sub_g = render_graph(gdata, {}, 120, 34, False, sel='s:1:a', owners=sub_own).split('\n')
+	at = sub_g.index(next(ln for ln in sub_g if 'INSPECTOR' in ln))
+	assert 's:1:a' in sub_own and sub_g[at + 1].split('│')[0].split() == ['A', 'mid'], sub_g
+	assert sum('┏' in ln for ln in sub_g) == 1 and '┏' in sub_g[sub_own.index('s:1:a')], sub_g
+	# its `selected` feed holds its own calls, not its session's
+	tnow = time.time()
+	two = [
+		{
+			'ts': tnow - 2,
+			'kind': 'tool',
+			'src': 'root',
+			'text': 'Read: root-only',
+			'nid': 'p:1',
+			'pid': 1,
+			'host': 'laptop',
+		},
+		{
+			'ts': tnow - 1,
+			'kind': 'tool',
+			'src': 'mid',
+			'text': 'Bash: sub-only',
+			'nid': 's:1:a',
+			'pid': 1,
+			'host': 'laptop',
+		},
+	]
+	FEED_FILTER[0] = 'selected'
+	feed = [ln[47:] for ln in render_graph({**gdata, 'events': two}, {}, 120, 34, False, sel='s:1:a').split('\n')]
+	FEED_FILTER[0] = 'all'
+	assert any('sub-only' in ln for ln in feed) and not any('root-only' in ln for ln in feed), feed
+	# the inspector's recent calls take their lane's colour from the flow: the same line looks the same in both
+	tinted = render_graph({**gdata, 'events': two}, {}, 120, 34, True, sel='p:1')
+	assert tinted.count(f'\033[2m{LANE_COLORS[0]}: root-only') == 2, tinted
+	# both logs scroll back from a copy, so newer events do not move them; End (offset 0) is live again
+	steps = [{**two[0], 'ts': tnow - 100 + i, 'text': f'Bash: step{i}'} for i in range(40)]
+	newer = [*steps, {**two[0], 'ts': tnow, 'text': 'Bash: step40'}]
+
+	def logs(evs):
+		out = render_graph({**gdata, 'events': evs}, {}, 120, 34, False, sel='p:1').split('\n')
+		left, right = [ln[:44] for ln in out], [ln[47:] for ln in out]
+		first = [
+			next((x.split('Bash: ')[1].split()[0] for x in side if 'Bash: step' in x), '') for side in (left, right)
+		]
+		return first, left, right
+
+	GRAPH.update(flow_off=5, recent_off=3)
+	(rec_top, flow_top), left, right = logs(steps)
+	assert (rec_top, flow_top) == ('step36', 'step34') and 'scrolled · End: live' in right[1], right
+	assert any(ln.startswith('recent') and 'scrolled' in ln for ln in left), left
+	assert logs(newer)[0] == ['step36', 'step34']
+	GRAPH.update(flow_off=0, recent_off=0)
+	(rec_top, flow_top), left, right = logs(newer)
+	assert (rec_top, flow_top) == ('step40', 'step40') and not any('scrolled' in ln for ln in left + right)
+	GRAPH['recent_off'] = 2
+	logs(steps)
+	render_graph({**gdata, 'events': steps}, {}, 120, 34, False, sel='s:1:a')
+	assert GRAPH['recent_off'] == 0, 'another agent inspected: live again'
+	# the wheel scrolls the log it is over; over the cards it selects (wheel_pane None)
+	render_graph(gdata, {}, 120, 34, False, sel='p:1')
+	assert wheel_pane(100, 5) == 'flow' and wheel_pane(5, 2) is None and wheel_pane(5, GRAPH['insp_row']) == 'recent'
+	render_graph(gdata, {}, 64, 18, False, sel='p:1')
+	assert wheel_pane(5, 2) is None and wheel_pane(5, GRAPH['flow_row']) == 'flow', GRAPH
+	GRAPH.update(flow_off=0, flow_snap=None, recent_off=0, recent_snap=None, recent_key=None)
+	# a click copies the id of the session a card belongs to: a subagent's is its parent's
+	assert card_session(deep_tree, 's:1:a')['nid'] == 'p:1' and card_session(deep_tree, 'p:2')['nid'] == 'p:2'
+	assert card_session(deep_tree, 'nope') is None
+	# the clickable list of the other views scrolls with the selection instead of cutting its tail
+	many_rows = {**data, 'tree': [dict(deep_tree[0], nid=f'p:{i}', pid=i, children=[]) for i in range(30)]}
+	LIST.update(top=0, sel=None)
+	lo = []
+	lout = render(many_rows, 64, 10, False, sel='p:20', owners=lo).split('\n')
+	assert len(lout) == 10 and 'p:20' in lo and lout[lo.index('p:20')].startswith('>'), lout
+	assert '▲' in lout[1] and '▼' in lout[9] and lo[1] is None and lo[9] is None, lout
+	assert '… ' in render(many_rows, 64, 10, False).split('\n')[-1]  # a list nobody clicks is cut as before
+	LIST.update(top=0, sel=None)
 	gev = [{**e, 'nid': 'p:1'} for e in gdata['events']]
 	gdeep = [dict(deep_tree[0], children=[dict(deep_tree[0]['children'][0], topic='run tests')])]
 	fl = flow_diagram(gev, [('laptop', gdeep)], 70, 10, False, 0)
-	assert len(fl) == 4 and fl[1].split() == ['1', 'msg'], fl
+	# a subagent's lane head is marked, and the row under it names its parent
+	assert len(fl) == 4 and fl[1].split() == ['1', 'msg', 'sub', 'of', 'root'] and '└ run tests' in fl[0], fl
+	assert '└' not in fl[0].split('⠋')[0], fl
 	assert 'spawn' in fl[3] and fl[3].index('+') < fl[3].index('▶') and 'run tests' in fl[3], fl  # newest at top
 	assert 'msg' in fl[2] and '»' in fl[2] and '▶' in fl[2] and 'check lock' in fl[2], fl
 	assert fl[2].index('»') < fl[2].index('▶') and all(visible_len(ln) <= 70 for ln in fl), fl
 	# a message addressed by agent id lands on that agent's lane, not on a dim ended-peer lane
 	byid = flow_diagram([{**gev[0], 'dst': 'a'}], [('laptop', gdeep)], 70, 10, False, 0)
-	assert 'msg' in byid[2] and byid[0].split() == ['·', 'root', SPINNER[0], 'run', 'tests'], byid
+	assert 'msg' in byid[2] and byid[0].split() == ['·', 'root', SPINNER[0], '└', 'run', 'tests'], byid
 	# an ended subagent's spawn never lands on a live sibling of the same type, nor on a lane with no lifeline
 	spawn = {**gev[1], 'dst': 'mid', 'text': 'old job'}
 	mid = gdeep[0]['children'][0]
@@ -4132,7 +4391,7 @@ def selftest():
 	# the inspector lists a send once, though the traffic holds it too
 	sc_own = dict(said, ts=tsc - 10, dst='claude@n2', text='build is green', pid=10)
 	sc_local = {**gdata, 'host': 'alpha', 'tree': [dict(sc, pid=10, events=[sc_own])], 'events': [sc_own]}
-	insp = render_graph({**sc_local, 'mesh': [green]}, {}, 160, 40, False, sel=10).split('\n')
+	insp = render_graph({**sc_local, 'mesh': [green]}, {}, 160, 40, False, sel='p:10').split('\n')
 	assert sum('build is green' in ln.split(' │ ')[0] for ln in insp) == 1, insp
 	sc_trees = [('alpha', [dict(sc, children=[sc_kid])]), ('beta', [sc_far])]
 	sc_fl = flow_diagram(flow_ev, sc_trees, 100, 12, False, 0)
@@ -4188,7 +4447,7 @@ def selftest():
 		{'ts': t9 - 1, 'kind': 'tool', 'src': 'general-purpose', 'text': 'Bash: x', 'nid': 's:1:k', 'host': 'h'},
 	]
 	lf = flow_diagram(life_ev, [('h', [lead])], 70, 10, False, 0)
-	assert lf[1].split() == ['1', 'call', '1', 'call'], lf
+	assert lf[1].split() == ['1', 'call', 'sub', 'of', 'lead', '·', '1', 'call'], lf
 	assert '¶ Read ' in lf[4] and lf[2].count('Bash') == 1, lf  # tagged beside the mark, never past the last lane
 	steps = [dict(life_ev[0], ts=t9 - 30), dict(life_ev[0], ts=t9 - 18, text='Bash: y', tin=3400, out=1200), life_ev[2]]
 	assert '$ 12s i3.4k o1.2k ' in flow_diagram(steps, [('h', [lead])], 90, 10, False, 0)[3]
@@ -4196,7 +4455,7 @@ def selftest():
 	assert lf[4].count('│') == 0 and '╌' in lf[3] and lf[2].count('│') == 1 and lf[2].count('$') == 1, lf
 	# a card's second line: the folder when idle, then every stat that fits
 	full_root = dict(deep_tree[0], tok_in=420000, tok_out=154000, tok_cache=13000000, tok_ctx=4e5, tok_win=1e6)
-	card = render_graph({**gdata, 'tree': [dict(full_root, cwd=str(HOME / 'proj'))]}, {}, 200, 30, False, sel=1)
+	card = render_graph({**gdata, 'tree': [dict(full_root, cwd=str(HOME / 'proj'))]}, {}, 200, 30, False, sel='p:1')
 	line2 = next(ln for ln in card.split('\n') if 'i420k o154k' in ln)
 	assert all(x in line2 for x in ('~/proj', 'cache 13M', 'ctx 40%', '2 agents 1 busy')), line2
 	# 40 subagents: one row per agent instead of boxes, a scrollable window that marks what is hidden
@@ -4264,15 +4523,15 @@ def selftest():
 					assert fl[0][c : c + 1].strip() and (set('│' + ''.join(marks)) & set(life) or i == 0), (w, c, fl)
 	VIEW['lanes'] = False
 	# the inspector shows the inspected agent's own calls in its spare rows
-	insp = render_graph({**gdata, 'events': gev}, {}, 120, 34, False, sel=1).split('\n')
+	insp = render_graph({**gdata, 'events': gev}, {}, 120, 34, False, sel='p:1').split('\n')
 	assert any(ln.startswith('recent') for ln in insp) and any('check lock' in ln.split('│')[0] for ln in insp), insp
 	# also when the shared feed has dropped them (it keeps the newest 150 of all agents), without doubling any
 	quiet = render_graph(
-		{**gdata, 'tree': [dict(deep_tree[0], events=gev)], 'events': gev[1:]}, {}, 120, 34, False, sel=1
+		{**gdata, 'tree': [dict(deep_tree[0], events=gev)], 'events': gev[1:]}, {}, 120, 34, False, sel='p:1'
 	)
 	left = [ln.split('│')[0] for ln in quiet.split('\n')]
 	assert sum('check lock' in ln for ln in left) == 1 and sum('run tests' in ln for ln in left) == 1, left
-	gnarrow = render_graph(gdata, {}, 64, 18, False, sel=1).split('\n')
+	gnarrow = render_graph(gdata, {}, 64, 18, False, sel='p:1').split('\n')
 	assert len(gnarrow) == 18 and any('LIVE FLOW & COMMS' in ln for ln in gnarrow)
 	VIEW.clear()
 	VIEW.update(saved)
@@ -4305,6 +4564,14 @@ def selftest():
 			exe = os.path.basename(argv_case[0])
 			got = live_misc({9: {'exe': exe, 'ppid': 0, 'tty': 1, 'since': 0, 'comm': exe}})
 			assert len(got) == 1 and got[0]['letter'] == want_letter, (argv_case, got)
+		for argv_case in (
+			['agy', '-p', '/credits', '--output-format', 'json'],
+			['agy', '-p', '/usage', '--output-format', 'json'],
+			['agent', 'about', '--format', 'json'],
+		):
+			globals()['procargs'] = lambda _pid, av=argv_case: av
+			exe = os.path.basename(argv_case[0])
+			assert live_misc({9: {'exe': exe, 'ppid': 0, 'tty': 1, 'since': 0, 'comm': exe}}) == [], argv_case
 	finally:
 		globals()['procargs'] = real
 
@@ -4382,6 +4649,12 @@ def parse_cli(argv):
 			i += 1
 			if argv[i] in MODES:
 				opts['mode'] = argv[i]
+		elif a in ('-h', '--help'):
+			print(USAGE)
+			sys.exit(0)
+		else:
+			print(USAGE, file=sys.stderr)
+			sys.exit(2)
 		i += 1
 	return opts
 
@@ -4465,6 +4738,7 @@ def main():
 		want = None
 		sel = None
 		owners = []
+		last_click = (None, 0.0)
 		fit_at = time.monotonic() + 1
 		fitting = bool(opts['fit'] and os.environ.get('WINDOWID'))
 		maximized = False
@@ -4478,11 +4752,10 @@ def main():
 				data = scan()
 				scan_at = time.monotonic() + 2
 			flat_now = flatten_tree(data['tree'], active_only=VIEW['active_only'], collapsed=COLLAPSED)
-			pids = []
-			for r in flat_now:
-				if isinstance(r, dict) and not r.get('kind') and r.get('pid') and r['pid'] not in pids:
-					pids.append(r['pid'])
-			if sel not in pids:
+			# every card is selectable by its node id, subagents too (they share their session's pid)
+			cards = {r['nid']: r for r in flat_now if isinstance(r, dict) and not r.get('kind') and r.get('nid')}
+			nids = list(cards)
+			if sel not in cards:
 				sel = None
 			try:
 				size = os.get_terminal_size()
@@ -4515,7 +4788,10 @@ def main():
 						if split_active
 						else render(data, max_w, None, False).split('\n')
 					)
-					target = (min(max_w, max(40, max(visible_len(x) for x in full) + 1)), min(50, len(full)))
+					# measure a note as the hint it stands in for: a click must not resize the popup for 3 s
+					note = NOTE[0] if NOTE[1] > time.time() else ''
+					widest = max(visible_len(x.replace(note, '? keys') if note else x) for x in full)
+					target = (min(max_w, max(40, widest + 1)), min(50, len(full)))
 					if target != want and target != (size.columns, size.lines):
 						want = target
 						threading.Thread(target=fit, args=target, daemon=True).start()
@@ -4525,6 +4801,9 @@ def main():
 				out = render_split(data, rmap, size.columns, size.lines, colored, sel, owners)
 			else:
 				out = render(data, size.columns, size.lines, colored, sel, owners)
+			while CLIP:
+				sys.stdout.write(osc52(CLIP.pop(0), bool(os.environ.get('TMUX'))))
+				sys.stdout.flush()
 			if out != prev:
 				# no trailing newline: writing past the last row would scroll the screen
 				sys.stdout.write('\033[H' + '\033[K\n'.join(out.split('\n')) + '\033[K\033[J')
@@ -4533,23 +4812,46 @@ def main():
 			ready, _, _ = select.select([fd], [], [], 0.125)
 			if not ready:
 				continue
-			keys = os.read(fd, 64)
+			keys = os.read(fd, 1024)
 			if not keys:
 				break  # tty gone; select would spin
+			# a wheel burst can cut a sequence at the read's end: its tail must not parse as Esc (quit) and stray keys
+			while (
+				re.search(rb'\x1b(\[[0-9;<]*|O)?$', keys)
+				and select.select([fd], [], [], 0.05)[0]
+				and (more := os.read(fd, 1024))
+			):
+				keys += more
 			for raw in re.findall(rb'\x1b\[<[0-9;]*[Mm]|\x1b\[[0-9;]*[A-Za-z~]|\x1bO.|.', keys, re.DOTALL):
 				k = raw
 				if mouse := re.fullmatch(rb'\x1b\[<(\d+);(\d+);(\d+)M', raw):
 					button, col, line = int(mouse[1]), int(mouse[2]) - 1, int(mouse[3]) - 1
-					if button in (64, 65) and VIEW['mode'] == 'graph' and col < GRAPH['left_w']:
-						GRAPH['top'] = max(0, GRAPH['top'] + (-3 if button == 64 else 3))
+					pane = wheel_pane(col, line) if VIEW['mode'] == 'graph' else None
+					if pane and button in (0, 64, 65):
+						GRAPH['focus'] = pane  # the log PgUp/PgDn scroll
+					if pane and button in (64, 65):
+						# down shows older calls; back at the top the log is live again
+						GRAPH[f'{pane}_off'] = max(0, GRAPH[f'{pane}_off'] + (3 if button == 65 else -3))
 						continue
-					if button in (64, 65):
+					if button in (64, 65):  # over the cards (or any list view): the previous or next card, like k/j
 						k = up[0] if button == 64 else down[0]
-					elif button == 0 and line < len(owners) and owners[line]:
-						# first click selects, a click on the selected agent jumps: focusing the popup never jumps
-						if owners[line] == sel:
-							threading.Thread(target=jump_and_hide, args=(sel,), daemon=True).start()
-						sel = owners[line]
+					elif (
+						button == 0
+						and line < len(owners)
+						and owners[line]
+						and (VIEW['mode'] != 'graph' or col < GRAPH['left_w'])  # not a click in the flow pane
+					):
+						nid, at = owners[line], time.monotonic()
+						# a click selects and copies; a second one on the same card within 0.4 s jumps to its terminal
+						if last_click[0] == nid and at - last_click[1] < 0.4 and nid in cards:
+							threading.Thread(target=jump_and_hide, args=(cards[nid]['pid'],), daemon=True).start()
+							last_click = (None, 0.0)
+							continue
+						last_click = (nid, at)
+						sel = nid
+						if session := card_session(data['tree'], nid):
+							taken = {r.get('sid') for r in flatten_tree(data['tree']) if isinstance(r, dict)}
+							threading.Thread(target=copy_session, args=(session, taken), daemon=True).start()
 						continue
 					else:
 						continue
@@ -4559,11 +4861,17 @@ def main():
 					if sel is None:
 						running = False
 					sel = None
-				elif (k in up or k in down) and pids:
+				elif (k in up or k in down) and nids:
 					step = -1 if k in up else 1
-					sel = pids[(pids.index(sel) + step) % len(pids)] if sel in pids else pids[0 if step > 0 else -1]
-				elif k in (b'\r', b'\n') and sel:
-					threading.Thread(target=jump_and_hide, args=(sel,), daemon=True).start()
+					sel = nids[(nids.index(sel) + step) % len(nids)] if sel in nids else nids[0 if step > 0 else -1]
+				elif k in (b'\x1b[5~', b'\x1b[6~') and VIEW['mode'] == 'graph':
+					pane = GRAPH['focus']
+					page = GRAPH[f'{pane}_page'] if k == b'\x1b[6~' else -GRAPH[f'{pane}_page']
+					GRAPH[f'{pane}_off'] = max(0, GRAPH[f'{pane}_off'] + page)
+				elif k in (b'\x1b[F', b'\x1bOF', b'\x1b[4~', b'\x1b[8~'):
+					GRAPH.update(flow_off=0, recent_off=0)
+				elif k in (b'\r', b'\n') and sel in cards:
+					threading.Thread(target=jump_and_hide, args=(cards[sel]['pid'],), daemon=True).start()
 				elif k == b'v':
 					VIEW['mode'] = MODES[(MODES.index(VIEW['mode']) + 1) % len(MODES)]
 					if VIEW['mode'] != 'graph':
@@ -4583,8 +4891,7 @@ def main():
 						save_view(saved_mode)
 						SHOW_SPLIT.set() if VIEW['split'] != 'off' else SHOW_SPLIT.clear()
 				elif k in (b'x', b' ') and sel is not None:
-					nid = f'p:{sel}'
-					COLLAPSED.remove(nid) if nid in COLLAPSED else COLLAPSED.add(nid)
+					COLLAPSED.remove(sel) if sel in COLLAPSED else COLLAPSED.add(sel)
 				elif k in BOOL_KEYS:
 					VIEW[BOOL_KEYS[k]] = not VIEW[BOOL_KEYS[k]]
 					# toggles stick from every window, the graph one too; the mode itself only changes with v

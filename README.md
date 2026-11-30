@@ -35,6 +35,7 @@ agent-top --mode graph                         # fullscreen topology + live mess
 agent-top --split --remote user@otherbox       # stacked multi-host view
 agent-top --split side --remote user@otherbox  # side-by-side multi-host view
 agent-top --selftest                           # run self-tests
+agent-top -h                                   # options
 ```
 
 ### Keys
@@ -56,7 +57,12 @@ agent-top --selftest                           # run self-tests
 | s                | plan limits                               |
 | ?                | key help                                  |
 | ↑↓ / j k / wheel | select                                    |
-| Enter / click    | jump to the session                       |
+| wheel on a log   | scroll the graph's recent calls or flow   |
+| PgUp / PgDn      | scroll the log last used                  |
+| End              | both logs back to live                    |
+| Enter            | jump to the session                       |
+| click            | select, copy the session ID               |
+| double-click     | jump to the session                       |
 
 ### Multi-host config
 

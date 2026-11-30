@@ -38,6 +38,9 @@ except OSError:  # Android denies /proc/stat: boot time = now minus our own star
 	BTIME = int(time.time() - int(Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19]) / HZ)
 CPU_PREV = {}
 ENV_CACHE = {}
+# agents started outside the agent tool get a spawn event when first seen: (child pid, since) -> (parent key, event)
+SPAWNS = {}
+STARTED = BTIME + int(Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19]) / HZ  # on the 'since' clock
 SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 RESET = '\033[0m'
 COLORS = {
@@ -1283,6 +1286,17 @@ def proc_environ(pid):
 	return out
 
 
+API_KEY_RE = re.compile(rb'(?:^|\0)ANTHROPIC_(?:API_KEY|AUTH_TOKEN)=[^\0]')
+
+
+def api_billed(pid):
+	"""A non-empty ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN bills an API key, not the plan. Only presence is checked."""
+	try:
+		return bool(API_KEY_RE.search(Path('/proc', str(pid), 'environ').read_bytes()))
+	except OSError:
+		return False
+
+
 def claude_default_model(base, cwd):
 	"""The model a session starts on before its first request: project settings, then user settings."""
 	for f in (Path(cwd) / '.claude/settings.local.json', Path(cwd) / '.claude/settings.json', base / 'settings.json'):
@@ -1336,6 +1350,7 @@ def live_claude(table):
 					'session_id': sid,
 					'cwd': cwd,
 					'waiting': d.get('waitingFor'),
+					'api': api_billed(pid),
 				}
 			)
 		except Exception:
@@ -1416,11 +1431,13 @@ def usage_probe(args):
 	return slash or 'about' in rest[:2]
 
 
-def live_misc(table, skip_pids=()):
+def live_misc(table, known=None):
+	"""Agents found by name in their command line. known maps the pids live_claude and live_codex hold to letters."""
+	known = known or {}
 	out = []
 	self_pid = os.getpid()
 	for pid, pi in table.items():
-		if pid in skip_pids or pid == self_pid:
+		if pid in known or pid == self_pid:
 			continue
 		args = procargs(pid)
 		if not args:
@@ -1484,19 +1501,15 @@ def live_misc(table, skip_pids=()):
 				'cwd': cwd,
 				'ollama_runner': match == 'ollama-runner',
 				'daemon_model': match in DAEMON_MODELS,
+				'api': match == 'claude' and api_billed(pid),
 			}
 		)
-	# Drop thin wrapper processes when their direct child is the exact same agent (e.g. node -> codex / bash -> agent).
-	by_ppid = {}
-	for item in out:
-		by_ppid.setdefault(item['ppid'], []).append(item)
-	return [
-		item
-		for item in out
-		if not any(
-			ch['letter'] == item['letter'] and ch['match'] == item['match'] for ch in by_ppid.get(item['pid'], ())
-		)
-	]
+	# A wrapper names its agent in argv (timeout 1800 claude -p, node …/codex exec, sh delegate vibe): drop it when its
+	# direct child is that agent, also when live_claude or live_codex holds the child. '?' covers unrelated tools.
+	fam = {item['pid']: item['match'] if item['letter'] == '?' else item['letter'] for item in out}
+	kin = {(table[p]['ppid'], letter) for p, letter in known.items() if p in table}
+	kin |= {(item['ppid'], fam[item['pid']]) for item in out}
+	return [item for item in out if (item['pid'], fam[item['pid']]) not in kin]
 
 
 def copilot_usage(sessions, db_path=None):
@@ -1895,6 +1908,51 @@ def nest_agents(agents, table):
 	return roots, children
 
 
+def same_task(topic, text):
+	"""A spawn's task is this agent's topic. A topic is cut to 36 characters, the event text to 160: a cut one matches
+	as a prefix."""
+	tp, want = oneline(topic, 200), oneline(text, 200)
+	return tp == want or (tp.endswith('…') and want.startswith(tp[:-1]))
+
+
+def shell_spawns(agents, children, table):
+	"""Spawn events for agents started by a shell command (the orchestrator's delegate), which no agent tool logs.
+
+	Each agent first seen nested under another gets one, at that moment, unless its parent's own spawn event names
+	it, by the rule flow_diagram's target() uses. Agents already running when agent-top started get none.
+	Returns {parent pid: [event]}. An event stays while its parent lives, also after its child ended; a child still
+	running but no longer an agent was a launcher (the npm codex shim before its binary starts) and loses it."""
+	now = time.time()
+	for a in agents:
+		pkey = (a['pid'], a['since'])
+		for ch in children.get(a['pid'], ()):
+			key = (ch['pid'], ch['since'])
+			if key in SPAWNS or ch['since'] < STARTED:
+				continue
+			nid = f'p:{ch["pid"]}'
+			told = any(
+				e.get('kind') == 'spawn'
+				and (
+					e.get('dst_nid') == nid
+					or same_task(topic(ch), e.get('text'))
+					or (-5 < ch['since'] - (e.get('ts') or 0.0) < 60 and ch['name'] == e.get('dst'))
+				)
+				for e in a['tok'].get('events') or ()
+			)
+			kind = MESH_AGENTS.get(ch['letter']) or ch.get('match') or ch['name']
+			ev = {'ts': now, 'kind': 'spawn', 'dst': kind, 'text': topic(ch) or ch['name'], 'dst_nid': nid}
+			SPAWNS[key] = (pkey, None if told else ev)
+	live = {(a['pid'], a['since']) for a in agents}
+	for key, (pkey, _) in list(SPAWNS.items()):
+		if pkey not in live or (key not in live and (table.get(key[0]) or {}).get('since') == key[1]):
+			del SPAWNS[key]
+	out = {}
+	for (pid, _), ev in SPAWNS.values():
+		if ev:
+			out.setdefault(pid, []).append(ev)
+	return out
+
+
 def drop_daemons(agents, table):
 	"""Resident model servers (whatisit's llama-server) count only while computing: a quiet top-level process with no
 	tty is a daemon. A headless agent under a live session is that session's worker and stays."""
@@ -1947,7 +2005,7 @@ def scan(sync=False):
 	stamp = time.monotonic()
 	claude = live_claude(table)
 	codex_list = live_codex(table)
-	agents = claude + codex_list + live_misc(table, {a['pid'] for a in claude + codex_list})
+	agents = claude + codex_list + live_misc(table, {a['pid']: a['letter'] for a in claude + codex_list})
 	copilot_usage(agents)
 	agy_usage(agents)
 	cursor_usage(agents)
@@ -1984,6 +2042,7 @@ def scan(sync=False):
 	total_in = sum(a['tok'].get('in', 0) for a in agents)
 	total_out = sum(a['tok'].get('out', 0) for a in agents)
 	roots, children = nest_agents(agents, table)
+	spawned = shell_spawns(agents, children, table)
 	seen_pids = set()
 	sub_ctx = {
 		'codex_subs': codex_subagent_index(skip_paths=[a.get('rollout') for a in agents if a.get('rollout')])
@@ -2077,6 +2136,10 @@ def scan(sync=False):
 		ev_list = tag_events(
 			t.get('events'), ev_src, a['pid'], f'p:{a["pid"]}', a.get('session_id') or a.get('rollout')
 		)
+		if a['pid'] in spawned:
+			ev_list = sorted(
+				ev_list + tag_events(spawned[a['pid']], ev_src, a['pid'], f'p:{a["pid"]}'), key=lambda e: e['ts']
+			)[-16:]
 		inbox = agy_inbox_events(a, ev_src)
 		if inbox:
 			all_events.extend(inbox)
@@ -2098,6 +2161,7 @@ def scan(sync=False):
 			'tok_cache': t.get('cache'),
 			'tok_out': t.get('out'),
 			'cwd': a.get('cwd') or '',
+			'api': a.get('api'),
 			'tok_ctx': t.get('ctx'),
 			'tok_win': t.get('window'),
 			'events': ev_list,
@@ -2641,12 +2705,7 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 			def near(ks):
 				return min(ks, key=lambda k: abs((nodes[k].get('since') or 0.0) - ts), default=None)
 
-			def same(topic):
-				# a topic is cut to 36 characters, the event text to 160: a cut one matches as a prefix
-				tp = oneline(topic, 200)
-				return tp == want or (tp.endswith('…') and want.startswith(tp[:-1]))
-
-			hit = near([k for k in cands if same(nodes[k].get('topic'))])
+			hit = near([k for k in cands if same_task(nodes[k].get('topic'), want)])
 			if not hit:
 				# by name only for a child that started with this spawn: a live sibling of the same type is not it
 				born = [k for k in cands if -5 < (nodes[k].get('since') or 0.0) - ts < 60]
@@ -2994,9 +3053,11 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 		if kids:
 			busy = sum(ch.get('state') == 'work' for ch in kids)
 			stats['kids'] = f'{len(kids)} agent{"" if len(kids) == 1 else "s"}' + (f' {busy} busy' if busy else '')
+		if node.get('api'):  # billed to an API key, not the plan's limits
+			stats['api'] = 'api key'
 		keep = min(visible_len(left), 24)  # room left for the activity
 		chosen = set()
-		for key in ('io', 'ctx', 'kids', 'cache'):  # most useful first; shown in a fixed order
+		for key in ('api', 'io', 'ctx', 'kids', 'cache'):  # most useful first; shown in a fixed order
 			trial = ' · '.join(stats[k] for k in stats if k in chosen or k == key)
 			if key in stats and visible_len(trial) + (keep + 2 if keep else 0) <= inner_w:
 				chosen.add(key)
@@ -3103,7 +3164,10 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 			f'{COLORS.get(inspected.get("letter", "?"), "") if colored else ""}{inspected.get("letter", "?")}{z} {b}{truncate(lname, max(10, insp_w - 4))}{z}'
 		)
 		tm = clock(now - inspected['since']) if inspected.get('since') else '-'
-		insp_lines.append(f'{d}state{z} {sc}{st}{z}  {d}pid{z} {inspected.get("pid") or "-"}  {d}time{z} {tm}')
+		insp_lines.append(
+			f'{d}state{z} {sc}{st}{z}  {d}pid{z} {inspected.get("pid") or "-"}  {d}time{z} {tm}'
+			+ (f'  {d}api key{z}' if inspected.get('api') else '')
+		)
 		if inspected.get('meta'):
 			insp_lines.append(f'{d}model{z} {model_style(inspected["meta"], st, colored)}{inspected["meta"]}{z}')
 		if inspected.get('tok_line'):
@@ -4699,7 +4763,7 @@ def selftest():
 			(a['letter'], a['model'], a['state'])
 			for a in live_misc({2: {'exe': 'claude', 'ppid': 0, 'tty': 0, 'since': 0, 'comm': 'claude'}})
 		] == [('C', 'sonnet', 'work')]
-		assert live_misc({2: {'exe': 'claude', 'ppid': 0, 'tty': 0, 'since': 0, 'comm': 'claude'}}, {2}) == []
+		assert live_misc({2: {'exe': 'claude', 'ppid': 0, 'tty': 0, 'since': 0, 'comm': 'claude'}}, {2: 'C'}) == []
 		for argv_case, want_letter in (
 			(['agy'], 'G'),
 			(['vibe'], 'V'),
@@ -4753,7 +4817,7 @@ def selftest():
 			23: ['agy', '-p', 'other orphan'],
 		}
 		globals()['procargs'] = lambda pid: argv_map.get(pid, [])
-		misc = live_misc(table, {10})
+		misc = live_misc(table, {10: 'C'})
 		assert {a['pid'] for a in misc} == {12, 20, 21, 22, 23}, misc
 		agents = [claude_a, *misc]
 		env_map = {
@@ -4795,6 +4859,151 @@ def selftest():
 		globals()['procargs'] = real
 		globals()['proc_environ'] = real_env
 		ENV_CACHE.clear()
+	# The orchestrator's delegate runs each agent as `sh delegate AGENT …` -> `timeout N AGENT …` -> the agent: the
+	# wrappers name it in argv, yet only the agent is a card, also when live_claude or live_codex holds it.
+	dlg = ['/bin/sh', '/h/.claude/skill-library/orchestrator/scripts/delegate']
+	codex = [
+		(14, 'node', ['node', '/h/nvm/bin/codex', 'exec', '-C', '/h/p']),
+		(15, 'codex', ['/h/nvm/lib/codex/vendor/codex/codex', 'exec', '-C', '/h/p']),
+	]
+	shapes = (  # agent, [(pid, exe, argv)] under timeout (13), the expected card, the pid live_claude/live_codex holds
+		('claude', [(14, '2.1.332', ['claude', '-p', '--model', 'opus'])], 14, None),
+		('claude', [(14, '2.1.332', ['claude', '-p', '--model', 'opus'])], None, 14),
+		('codex', codex, 15, None),
+		('codex', codex, None, 15),
+		(
+			'cursor',
+			[(14, 'node', ['/h/.local/bin/cursor-agent', '/h/.local/share/cursor-agent/versions/1/index.js'])],
+			14,
+			None,
+		),
+		('copilot', [(14, 'copilot', ['copilot', '-s', '--allow-all', '-p', 'task'])], 14, None),
+		('agy', [(14, 'agy', ['agy', '--dangerously-skip-permissions', '-p', 'task'])], 14, None),
+		('vibe', [(14, 'vibe-rs', ['/h/uv/mistral-vibe/vibe/_bin/vibe-rs', '--auto-approve', '--trust'])], 14, None),
+	)
+	try:
+		for agent, chain, want, held in shapes:
+			argv_map = {11: ['bash'], 12: [*dlg, agent, '/h/p', 'opus'], 13: ['timeout', '1800', agent, '-p', 'task']}
+			if agent == 'codex':
+				argv_map[13] = ['timeout', '1800', 'codex', 'exec', '-C', '/h/p']
+			table = {10: {'exe': 'claude', 'ppid': 1}, 11: {'exe': 'bash', 'ppid': 10}, 12: {'exe': 'dash', 'ppid': 11}}
+			table[13] = {'exe': 'timeout', 'ppid': 12}
+			for pid, exe, argv in chain:
+				table[pid] = {'exe': exe, 'ppid': pid - 1}
+				argv_map[pid] = argv
+			for pid in table:
+				table[pid].update(tty=0, since=0, comm=table[pid]['exe'], start=pid)
+			globals()['procargs'] = lambda pid, m=argv_map: m.get(pid, [])
+			known = {10: 'C'} | ({held: 'X' if agent == 'codex' else 'C'} if held else {})
+			got = [a['pid'] for a in live_misc(table, known)]
+			assert got == ([want] if want else []), (agent, chain, held, got)
+	finally:
+		globals()['procargs'] = real
+	# One card for a headless `claude -p` and its session file; the API marker follows a non-empty key variable in
+	# the process environment, read from /proc of real processes, and the key itself appears nowhere.
+	import subprocess
+
+	secret = 'sk-ant-selftest-' + 'q' * 12
+	clean = {k: v for k, v in os.environ.items() if not k.startswith(('ANTHROPIC_', 'CLAUDE'))}
+	envs = (clean, dict(clean, ANTHROPIC_API_KEY=secret), dict(clean, ANTHROPIC_AUTH_TOKEN=''))
+	cmd = [sys.executable, '-I', '-c', 'import sys; sys.stdin.read()']
+	procs = [subprocess.Popen(cmd, stdin=subprocess.PIPE, env=e) for e in envs]
+	saved_cfg = os.environ.get('CLAUDE_CONFIG_DIR')
+	real_table = read_proc_table
+	try:
+		top, run, blank = (p.pid for p in procs)
+		assert not api_billed(top) and api_billed(run) and not api_billed(blank) and not api_billed(-1)
+		assert API_KEY_RE.search(b'A=1\0ANTHROPIC_AUTH_TOKEN=t\0') and not API_KEY_RE.search(b'XANTHROPIC_API_KEY=t')
+		with tempfile.TemporaryDirectory() as td:
+			os.environ['CLAUDE_CONFIG_DIR'] = td
+			(Path(td) / 'sessions').mkdir()
+			table = {1: {'exe': 'init', 'ppid': 0}, top: {'exe': 'claude', 'ppid': 1}, 11: {'exe': 'bash', 'ppid': top}}
+			table |= {
+				12: {'exe': 'dash', 'ppid': 11},
+				13: {'exe': 'timeout', 'ppid': 12},
+				run: {'exe': '2.1.3', 'ppid': 13},
+			}
+			for i, pid in enumerate(table):
+				table[pid].update(tty=0, since=STARTED - 100 + i, comm=table[pid]['exe'], start=1000 + i, ticks=0)
+			for pid, sid in ((top, 'a' * 8), (run, 'b' * 8)):
+				f = Path(td) / 'sessions' / f'{pid}.json'
+				f.write_text(json.dumps({'pid': pid, 'sessionId': sid, 'cwd': td, 'procStart': table[pid]['start']}))
+			argv_map = {
+				top: ['claude'],
+				11: ['bash'],
+				12: [*dlg, 'claude', '/h/p', 'opus'],
+				13: ['timeout', '1800', 'claude', '-p', '--model', 'opus'],
+				run: ['claude', '-p', '--model', 'opus'],
+			}
+			globals()['procargs'] = lambda pid: argv_map.get(pid, [])
+			ENV_CACHE.clear()
+			claude = live_claude(table)
+			agents = claude + live_misc(table, {a['pid']: a['letter'] for a in claude})
+			roots, kids = nest_agents(agents, table)
+			assert [a['pid'] for a in roots] == [top] and [a['pid'] for a in kids[top]] == [run], (roots, kids)
+			assert {a['pid']: a['api'] for a in agents} == {top: False, run: True}
+			assert kids[top][0]['model'] == 'opus' and secret not in json.dumps(agents)
+			# the whole scan: one card for the run, nested; a spawn arrow only for a run started after agent-top
+			globals()['read_proc_table'] = lambda: table
+			SPAWNS.clear()
+			for n in range(3):
+				data = scan()
+				assert [(r['nid'], [c['nid'] for c in r['children']]) for r in data['tree']] == [
+					(f'p:{top}', [f'p:{run}'])
+				], data['tree']
+				assert data['tree'][0]['children'][0]['api'] is True and not data['tree'][0]['api']
+				assert secret not in json.dumps(data)
+				spawns = [(e['nid'], e['dst_nid']) for e in data['events'] if e['kind'] == 'spawn']
+				assert spawns == ([] if n == 0 else [(f'p:{top}', f'p:{run}')]), (n, spawns)
+				table[run]['since'] = STARTED + 1  # from here on, a run agent-top saw start
+	finally:
+		globals()['procargs'] = real
+		globals()['read_proc_table'] = real_table
+		SPAWNS.clear()
+		ENV_CACHE.clear()
+		for p in procs:
+			p.kill()
+			p.wait()
+		if saved_cfg is None:
+			os.environ.pop('CLAUDE_CONFIG_DIR', None)
+		else:
+			os.environ['CLAUDE_CONFIG_DIR'] = saved_cfg
+	# An agent a shell command starts gets one spawn event from its parent when first seen, never again, and none
+	# when it ran before agent-top started or its parent's spawn tool already names it.
+	SPAWNS.clear()
+	try:
+		par = {'pid': 10, 'since': 1.0, 'letter': 'C', 'name': 'top', 'tok': {}}
+		old = {'pid': 11, 'since': STARTED - 50, 'letter': 'C', 'name': 'old', 'tok': {'title': 'old run'}}
+		new = {
+			'pid': 12,
+			'since': STARTED + 5,
+			'letter': 'C',
+			'name': 'agent-top-70',
+			'tok': {'title': 'Fix agent-top'},
+		}
+		told = {'pid': 13, 'since': STARTED + 6, 'letter': 'X', 'name': 'x', 'tok': {'title': 'review the diff'}}
+		par['tok']['events'] = [{'ts': STARTED + 6, 'kind': 'spawn', 'dst': 'worker', 'text': 'review the diff'}]
+		assert shell_spawns([par, old], {10: [old]}, {}) == {} and SPAWNS == {}
+		got = shell_spawns([par, old, new, told], {10: [old, new, told]}, {})
+		assert [(e['kind'], e['dst_nid'], e['dst'], e['text']) for e in got[10]] == [
+			('spawn', 'p:12', 'claude', 'Fix agent-top')
+		], got
+		assert shell_spawns([par, old, new, told], {10: [old, new, told]}, {}) == got  # the same one, same time
+		assert shell_spawns([par, old, told], {10: [old, told]}, {}) == got  # it ended: the arrow stays
+		# the npm codex shim is a card for one scan before its binary starts: only the binary keeps an arrow
+		shim = {'pid': 14, 'since': STARTED + 7, 'letter': 'X', 'name': 'p', 'match': 'codex', 'tok': {}}
+		native = {'pid': 15, 'since': STARTED + 7, 'letter': 'X', 'name': 'p', 'tok': {}}
+		shell_spawns([par, shim], {10: [shim]}, {})
+		running = {14: {'since': STARTED + 7}, 15: {'since': STARTED + 7}}
+		assert [e['dst_nid'] for e in shell_spawns([par, native], {10: [native]}, running)[10]] == ['p:12', 'p:15']
+		node = {'nid': 'p:12', 'state': 'work', 'letter': 'C', 'name': 'agent-top-70', 'topic': 'Fix agent-top'}
+		ptree = [{'nid': 'p:10', 'state': 'work', 'letter': 'C', 'name': 'top', 'children': [node]}]
+		ev = dict(got[10][0], src='top', nid='p:10', host='h')
+		flow = '\n'.join(flow_diagram([ev], [('h', ptree)], 100, 8, False, 0))
+		assert '╌' in flow and 'Fix agent-top' in flow and '+' in flow, flow
+		assert shell_spawns([old], {}, {}) == {} and SPAWNS == {}  # its parent is gone
+	finally:
+		SPAWNS.clear()
 
 
 def set_maximized(on):

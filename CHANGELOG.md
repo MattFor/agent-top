@@ -13,6 +13,8 @@
 - A click on a session copies its ID for the agent's resume command, or its shared-compute address when it has none. The copy works in X11 terminals, in tmux and over ssh.
 - Subagent cards can be selected by click or keyboard, each with its own inspector and recent calls. In the graph's flow, a subagent's lane is marked and names its parent.
 - The graph's flow and the inspector's recent calls scroll with the wheel or PgUp and PgDn. A scrolled log holds still and says so; End brings both back to live.
+- A Claude session billed to an API key, not to the plan's limits, says `api key` on its card and in the inspector.
+- An agent started by a shell command, such as a script that runs `claude -p`, gets a spawn arrow from its parent in the graph's flow.
 
 ### Changed
 
@@ -28,6 +30,7 @@
 - `-h` and `--help` print the usage instead of crashing when the output is not a terminal. An unknown option prints the usage instead of starting the TUI.
 - The popup's session list scrolls with the selection when it is longer than the window.
 - Short usage checks that other tools run, such as `agy -p /credits`, no longer show up as sessions.
+- An agent started through a wrapper, such as `timeout 1800 claude -p` or the npm `codex exec`, shows as one card instead of two.
 - Detached agents started by a Claude Code session now nest under that session instead of showing as top-level sessions.
 - A headless agent that a session started stays listed while it waits, instead of disappearing until it works again.
 - Message arrows in the graph's flow stay on their agents' lanes when lanes come and go. A message from or to an agent with no lane, such as an Antigravity background task, ends at the edge of the lanes with its name.

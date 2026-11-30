@@ -3594,11 +3594,10 @@ def jump(pid):
 	return False
 
 
-def jump_and_hide(pid):
+def jump_or_note(pid):
+	# Agent Top stays open: MattFor jumps between sessions from it.
 	if not jump(pid):
 		NOTE[:] = ['no terminal found', time.time() + 3]
-	elif os.environ.get('WINDOWID'):
-		run('xdotool', 'windowminimize', os.environ['WINDOWID'])
 
 
 def card_session(nodes, nid, session=None):
@@ -5274,7 +5273,7 @@ def main():
 						nid, at = owners[line], time.monotonic()
 						# a click selects and copies; a second one on the same card within 0.4 s jumps to its terminal
 						if last_click[0] == nid and at - last_click[1] < 0.4 and nid in cards:
-							threading.Thread(target=jump_and_hide, args=(cards[nid]['pid'],), daemon=True).start()
+							threading.Thread(target=jump_or_note, args=(cards[nid]['pid'],), daemon=True).start()
 							last_click = (None, 0.0)
 							continue
 						last_click = (nid, at)
@@ -5301,7 +5300,7 @@ def main():
 				elif k in (b'\x1b[F', b'\x1bOF', b'\x1b[4~', b'\x1b[8~'):
 					GRAPH.update(flow_off=0, recent_off=0)
 				elif k in (b'\r', b'\n') and sel in cards:
-					threading.Thread(target=jump_and_hide, args=(cards[sel]['pid'],), daemon=True).start()
+					threading.Thread(target=jump_or_note, args=(cards[sel]['pid'],), daemon=True).start()
 				elif k == b'v':
 					VIEW['mode'] = MODES[(MODES.index(VIEW['mode']) + 1) % len(MODES)]
 					if VIEW['mode'] != 'graph':

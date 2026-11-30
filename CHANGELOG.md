@@ -19,7 +19,7 @@
 ### Changed
 
 - The graph's flow lists the newest events at the top.
-- A double click jumps to a session's terminal. A single click only selects it.
+- A double click jumps to a session's terminal. A single click only selects it. Agent Top stays open after a jump.
 - The wheel over the graph's cards selects the previous or next one, like `j` and `k`.
 - The inspector's recent calls have the colours of the same calls in the flow.
 

@@ -439,6 +439,12 @@ def classify_tool_event(name, args, ts=None):
 		# shared-compute addresses sessions on any machine: keep the whole target to match them by later
 		mesh = bool(sent) or 'shared-compute' in str(name) or 'shared_compute' in str(name)
 		ev = {'ts': ts_val, 'kind': 'msg', 'dst': oneline(dst, 80 if mesh else 24), 'text': oneline(txt, EVENT_TEXT)}
+		# Claude Code reaches another session through a socket named by that session's pid
+		sock = re.fullmatch(r'uds:.*/(\d+)\.sock', str(dst))
+		if sock and not mesh:
+			ev.update(dst=f'pid {sock[1]}', dst_nid=f'p:{sock[1]}')
+		elif not mesh and ev['dst'] != str(dst):  # a long id (a Codex thread) is cut for display, kept whole to match
+			ev['dst_id'] = str(dst)
 		return dict(ev, mesh=True) if mesh else ev
 	if low in WAIT_TOOLS:
 		dst = i.get('id') or i.get('task_id') or i.get('Action') or i.get('action') or ''
@@ -1896,6 +1902,45 @@ def drop_daemons(agents, table):
 	return [a for a in agents if not (a.get('misc') and not a['tty'] and a['state'] != 'work' and a['pid'] in top)]
 
 
+def agy_inbox_events(a, dst_label):
+	"""An Antigravity conversation's inbox as msg events, each end stamped with the node id the flow draws it at.
+
+	A `<conversation>/task-N` sender is a background run_command of that conversation reporting its end: it is no
+	agent, so its id is never a node's and its arrow comes in from the pane edge. A bare uuid is a child conversation."""
+	if a.get('letter') != 'G' or not a.get('session_id') or not a.get('brain_dir'):
+		return []
+	msg_dir = Path(a['brain_dir']) / str(a['session_id']) / '.system_generated/messages'
+	if not msg_dir.is_dir():
+		return []
+	own, out = f'p:{a["pid"]}', []
+	for mf in sorted(msg_dir.glob('*.json'), key=os.path.getmtime, reverse=True)[:8]:
+		if mf.name == 'read.json':
+			continue
+		try:
+			md = json.loads(mf.read_text())
+			sender = str(md.get('sender') or '').split('/')[-1]
+			if not sender or sender == 'user':
+				continue
+			child = UUID_RE.fullmatch(sender)
+			title = (md.get('renderDetails') or {}).get('messageTitle') or md.get('content') or ''
+			out.append(
+				{
+					'ts': iso_epoch(md.get('timestamp')) or os.path.getmtime(mf),
+					'kind': 'msg',
+					'src': oneline(sender[:8] if child else sender, 20),
+					'dst': dst_label,
+					'text': oneline(title, EVENT_TEXT),
+					'pid': a['pid'],
+					'nid': f's:{a["session_id"]}:{sender}' if child else f'{own}/{sender}',
+					'dst_nid': own,
+					'host': HOST,
+				}
+			)
+		except Exception:
+			pass
+	return out
+
+
 def scan(sync=False):
 	global LIVE  # noqa: PLW0603 rebinding is atomic for the limits thread; clear+update is not
 	table = read_proc_table()
@@ -1974,43 +2019,13 @@ def scan(sync=False):
 			}
 			if ev.get('mesh'):
 				item['mesh'] = True
+			for key in ('dst_nid', 'dst_id'):
+				if ev.get(key):
+					item[key] = ev[key]
 			tagged.append(item)
 			if not twin:
 				all_events.append(item)
 		return tagged[-16:]
-
-	def agy_inbox_events(a, dst_label):
-		if a.get('letter') != 'G' or not a.get('session_id') or not a.get('brain_dir'):
-			return []
-		msg_dir = Path(a['brain_dir']) / str(a['session_id']) / '.system_generated/messages'
-		if not msg_dir.is_dir():
-			return []
-		out = []
-		for mf in sorted(msg_dir.glob('*.json'), key=os.path.getmtime, reverse=True)[:8]:
-			if mf.name == 'read.json':
-				continue
-			try:
-				md = json.loads(mf.read_text())
-				sender = str(md.get('sender') or '').split('/')[-1]
-				if not sender or sender == 'user':
-					continue
-				if UUID_RE.fullmatch(sender):
-					sender = sender[:8]
-				title = (md.get('renderDetails') or {}).get('messageTitle') or md.get('content') or ''
-				out.append(
-					{
-						'ts': iso_epoch(md.get('timestamp')) or os.path.getmtime(mf),
-						'kind': 'msg',
-						'src': oneline(sender, 20),
-						'dst': dst_label,
-						'text': oneline(title, EVENT_TEXT),
-						'pid': a['pid'],
-						'host': HOST,
-					}
-				)
-			except Exception:
-				pass
-		return out
 
 	def build_sub(sub, parent_pid, sid):
 		nonlocal total_in, total_out
@@ -2588,7 +2603,7 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 
 	tints, when given, is filled with each lane's colour, so the inspector can paint its calls the same."""
 	y, m, d, b, z = ('\033[33m', '\033[35m', '\033[2m', '\033[1m', RESET) if colored else ('',) * 5
-	nodes, kids, names, parent = {}, {}, {}, {}
+	nodes, kids, names, ids, parent = {}, {}, {}, {}, {}
 
 	def walk(n, host):
 		k = (host, n.get('nid') or str(id(n)))
@@ -2596,8 +2611,9 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 		kids[k] = [walk(ch, host) for ch in n.get('children', ())]
 		for ck in kids[k]:
 			parent[ck] = k
-		# SendMessage / send_input address agents by id, the last part of the nid
-		for s in (n.get('name'), n.get('topic'), str(n.get('nid') or '').rsplit(':', 1)[-1]):
+		if n.get('nid'):  # SendMessage / send_input address agents by id, the last part of the nid
+			ids[(host, str(n['nid']).rsplit(':', 1)[-1])] = k
+		for s in (n.get('name'), n.get('topic')):
 			if s:
 				names.setdefault((host, s), k)
 				names.setdefault((host, oneline(s, 20)), k)
@@ -2615,6 +2631,8 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 		h, dst = e.get('host'), e.get('dst')
 		if 'to' in e:  # a shared-compute message, its lane already matched by session id on any host
 			return e['to'] or (h, '~' + str(dst))
+		if e.get('dst_nid'):  # the receiver's node id, stamped when the event was read
+			return (h, e['dst_nid']) if (h, e['dst_nid']) in nodes else (h, '~' + str(dst))
 		if e.get('kind') == 'spawn':
 			# subagents share a type name, so match the spawned child by its whole task, then by name
 			ts, want = e.get('ts') or 0.0, oneline(e.get('text'), 200)
@@ -2634,20 +2652,20 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 				born = [k for k in cands if -5 < (nodes[k].get('since') or 0.0) - ts < 60]
 				hit = near([k for k in born if nodes[k].get('name') == dst])
 			return hit or (h, '~' + (want or dst))
-		return names.get((h, dst)) or (h, '~' + dst)
+		return ids.get((h, e.get('dst_id') or dst)) or names.get((h, dst)) or (h, '~' + dst)
 
 	evs = sorted(events, key=lambda e: e.get('ts', 0.0))[-max(1, height - 1) :]
 	rows, used = [], {}
 	for e in evs:
-		h, src = e.get('host'), str(e.get('src') or '?')
-		s = (h, e.get('nid')) if (h, e.get('nid')) in nodes else names.get((h, src)) or (h, '~' + src)
+		h, src, nid = e.get('host'), str(e.get('src') or '?'), e.get('nid')
+		# a sender known by node id is drawn on that node's lane or none: a namesake is another agent
+		s = (h, nid) if (h, nid) in nodes else (h, '~' + src) if nid else names.get((h, src)) or (h, '~' + src)
 		t = target(e, s) if e.get('kind') in ('msg', 'spawn') and e.get('dst') else None
 		rows.append((e, s, t))
-	# a lane needs a lifeline: an ended agent seen only as a target gets none, so no arrow may point at it
-	srcs = {s for _e, s, _t in rows}
+	# only an agent in the tree gets a lane (a lifeline); any other end of an arrow sits on the pane edge
 	for e, s, t in rows:
 		for k in (s, t):
-			if k and (k in nodes or k in srcs):
+			if k in nodes:
 				used[k] = e.get('ts', 0.0)
 	order = {k: i for i, k in enumerate(nodes)}
 	rank = {h: i for i, (h, _) in enumerate(trees)}
@@ -2674,7 +2692,7 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 
 	def peer(t, e):
 		# an ended spawn's key is its task, already in the text: name its type instead
-		return short(t) if t in nodes or (t and t in srcs) else e.get('dst') or '?'
+		return short(t) if t in nodes else e.get('dst') or '?'
 
 	newest = {s: i for i, (_e, s, _t) in enumerate(rows)}
 	blink, dots = tick % 4 < 2, ' ' + ('·' * (1 + tick // 3 % 3)).ljust(3)
@@ -2690,7 +2708,7 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 		mk = event_mark(e)
 		return HOLLOW.get(mk, ' ') if hold and not blink else mk
 
-	if not forced and (compact or len(lanes) > cap):
+	if not lanes or (not forced and (compact or len(lanes) > cap)):
 		# more agents than readable lifelines: one line per event, the agent named in its own colour
 		who_w = max(10, min(24, width // 5))
 		listed, seen = [], {}
@@ -2728,29 +2746,25 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 		lanes = [k for k in lanes if k in keep]
 	lane_w = min(30, max(4, (avail - 1) // max(1, len(lanes) - 1)))
 	col = {k: i * lane_w for i, k in enumerate(lanes)}
-	# a lifeline runs only while its agent exists: from its spawn (or the oldest row) to now, or to its last event once ended
+	# a lifeline runs while its agent exists: from its spawn (or the oldest row) to now
 	t0 = rows[0][0].get('ts', 0.0) if rows else 0.0
 	life = {}
 	for i, (_e, s, t) in enumerate(rows):
 		for k in (s, t):
-			if k in col:
-				life[k] = (life.get(k, (i, i))[0], i)
-	for k, (lo, hi) in life.items():
-		n = nodes.get(k)
-		born = 0 if n and (n.get('since') or 0.0) <= t0 else lo
-		life[k] = (born, len(rows) if n else hi)
+			if k in col and k not in life:
+				life[k] = (0 if (nodes[k].get('since') or 0.0) <= t0 else i, len(rows))
 	span = lane_w * (len(lanes) - 1) + 1
+	edge = span  # the column between the last lane and the text: an arrow's end with no lane sits there
 	text_w = max(0, width - ts_w - span - 1)
 
 	hdr = ' ' * ts_w
 	for i, k in enumerate(lanes):
-		n = nodes.get(k)
-		st = (n or {}).get('state')
+		st = nodes[k].get('state')
 		ind = SPINNER[tick % len(SPINNER)] if st == 'work' else ('●' if tick % 4 < 2 else ' ') if st == 'wait' else '·'
 		last = i == len(lanes) - 1
 		sub = '└ ' if k in parent else ''  # a subagent: the row below names its parent
 		cell = truncate(f'{ind} {sub}{short(k)}', max(1, width - visible_len(hdr)) if last else lane_w - 1)
-		cell = f'{b if k == sel else ""}{tint[k] if n else d}{cell}{z}'
+		cell = f'{b if k == sel else ""}{tint[k]}{cell}{z}'
 		hdr += cell if last else pad_to(cell, lane_w)
 	# under each lifeline's head: what that agent did in this window and how full its context is
 	stats = ' ' * ts_w
@@ -2783,7 +2797,7 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 	seen_at = {}
 	for i, (e, s, t) in enumerate(rows):
 		prev, seen_at[s] = seen_at.get(s), e.get('ts') or 0.0
-		cells, paint = [' '] * span, [''] * span
+		cells, paint = [' '] * (span + 1), [''] * (span + 1)
 		for k, x in col.items():
 			if life[k][0] <= i <= life[k][1]:
 				cells[x], paint[x] = '│', d + (tint[k] if k == sel else '')
@@ -2797,6 +2811,11 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 		hold = holding(i, e, s)
 		mk, tail = mark_of(e, hold), dots if hold else ''
 		xs, xt = col.get(s), col.get(t)
+		gone = ''
+		if kind == 'msg' and t and (xs is None) != (xt is None):
+			# one end has no lane (it ended, its lane was cut, or it is no agent, like an agy background task)
+			gone = label(s) if xs is None else peer(t, e)
+			xs, xt = (edge, xt) if xs is None else (xs, edge)
 		if xs is not None and xt is not None and xs != xt:
 			ac, ch, lab = (y, '─', 'msg') if kind == 'msg' else (m, '╌', 'spawn')
 			lo, hi = sorted((xs, xt))
@@ -2805,9 +2824,9 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 			if hi - lo - 1 >= len(lab) + 2:
 				x0 = lo + 1 + (hi - lo - 1 - len(lab)) // 2
 				cells[x0 : x0 + len(lab)] = lab
-			cells[xs], paint[xs] = mk, tint[s]
+			cells[xs], paint[xs] = mk, tint.get(s, ac)
 			cells[xt], paint[xt] = '▶' if xt > xs else '◀', ac
-			note, ncol = txt + tail, ''
+			note, ncol = (f' {gone}: ' if gone else '') + txt + tail, ''
 		else:
 			who = '' if xs is not None else f'{label(s)}: '
 			if kind == 'wait':
@@ -2849,10 +2868,11 @@ def flow_diagram(events, trees, width, height, colored, tick, sel=None, compact=
 		line += z if cur else ''
 		# messages and spawns are the flow itself: wrap them instead of cutting them off
 		wrap = kind in ('msg', 'spawn') and text_w > 12
-		parts = textwrap.wrap(note, text_w, max_lines=3, placeholder=' …') if wrap else [note]
+		indent = ' ' if gone else ''  # an edge row's text starts a column in: its wrapped lines too
+		parts = textwrap.wrap(note, text_w, max_lines=3, placeholder=' …', subsequent_indent=indent) if wrap else [note]
 		parts = parts or ['']
-		blk = [f'{d}{fmt_ts(e.get("ts"))}{z} {line} {ncol}{truncate(parts[0], text_w)}{z if ncol else ""}']
-		blk += [f'{" " * ts_w}{rail} {ncol}{truncate(p, text_w)}{z if ncol else ""}' for p in parts[1:]]
+		blk = [f'{d}{fmt_ts(e.get("ts"))}{z} {line}{ncol}{truncate(parts[0], text_w)}{z if ncol else ""}']
+		blk += [f'{" " * ts_w}{rail}{ncol}{truncate(p, text_w)}{z if ncol else ""}' for p in parts[1:]]
 		blocks.append(blk)
 	room = max(1, height - len(out))
 	body = []
@@ -2895,7 +2915,7 @@ def render_graph(local_data, remotes_map=None, width=120, height=None, colored=T
 	if VIEW['limits']:
 		foot += [limit_row(*f, colored, now) for f in local_data.get('foot', ())] or [d + 'limits …' + z]
 	if VIEW['help']:
-		flow_key = '● step time, i/o tokens, ctx  ─msg─▶ message  ╌spawn╌▶ new agent  ○ wait  dim lane: ended'
+		flow_key = '● step time, i/o tokens, ctx  ─msg─▶ message  ╌spawn╌▶ new agent  ○ wait  ─▶ name: no lane'
 		flow_key += '  wheel/PgUp/PgDn scroll a log  End live'
 		foot += [d + x + z for x in (*LEGEND, flow_key)]
 	two_pane = width >= 96
@@ -4468,8 +4488,63 @@ def selftest():
 	assert sc_fl[0].split()[:2] == ['alpha', 'beta'], sc_fl
 	arrow = next(ln for ln in sc_fl if 'build is green' in ln)
 	assert arrow.index('»') < arrow.index('msg') < arrow.index('▶') < arrow.index('build'), sc_fl
-	lost = next(ln for ln in sc_fl if 'nobody home' in ln)
-	assert '─msg▶ claude@n2: nobody home' in lost and lost.count('▶') == 1, 'no arrowhead on a missing lane'
+
+	def heads(hdr):
+		"""Lane columns: each lane's state mark starts its header cell."""
+		return [c for c, ch in enumerate(hdr) if ch in '·●' + SPINNER]
+
+	# a receiver with no lane: the arrow ends on the pane edge, past the last lane, and the text names it
+	lost, sc_heads = next(ln for ln in sc_fl if 'nobody home' in ln), heads(sc_fl[1])
+	assert lost.index('»') == sc_heads[0] and lost.index('▶') == sc_heads[-1] + 1, sc_fl
+	assert lost[sc_heads[-1] + 1 :].startswith('▶ claude@n2: nobody home'), sc_fl
+	sock = classify_tool_event('SendMessage', {'to': 'uds:/run/user/1/cc-socks/9882.sock', 'message': 'hi'})
+	assert (sock['dst'], sock['dst_nid']) == ('pid 9882', 'p:9882'), 'a session socket names its pid'
+	thread = '0199aaaa-bbbb-7ccc-8ddd-eeeeffff0000'  # a Codex thread id, longer than a shown name
+	told = dict(classify_tool_event('send_input', {'id': thread, 'message': 'go'}), src='lead', nid='p:10', host='h')
+	cx_fl = flow_diagram(
+		[told], [('h', [dict(sc, children=[dict(sc_kid, nid=f's:aaaa1111:{thread}')])])], 90, 9, False, 0
+	)
+	assert next(ln for ln in cx_fl if 'go' in ln).index('▶') == heads(cx_fl[0])[1], cx_fl
+	# arrows follow the lanes: each end is a node id, drawn wherever that node's lane is in this frame
+	tq, cid, kid_id = time.time(), 'c0ffee00-0000-4000-8000-000000000001', 'beef0000-0000-4000-8000-000000000002'
+	with tempfile.TemporaryDirectory() as td:
+		box = Path(td) / cid / '.system_generated/messages'
+		box.mkdir(parents=True)
+		for i, (who, title) in enumerate(((f'{cid}/task-38', 'Inspect keys was canceled'), (kid_id, 'survey done'))):
+			at = datetime.datetime.fromtimestamp(tq - 20 + i, datetime.UTC).isoformat()
+			msg = {'sender': who, 'recipient': cid, 'timestamp': at, 'renderDetails': {'messageTitle': title}}
+			(box / f'm{i}.json').write_text(json.dumps(msg))
+		agy_row = {'letter': 'G', 'session_id': cid, 'brain_dir': td, 'pid': 77}
+		inbox = {e['src']: e for e in agy_inbox_events(agy_row, 'web')}
+	# an agy task is a background run_command reporting to its own conversation: no agent, so an id no node has
+	assert (inbox['task-38']['nid'], inbox['task-38']['dst_nid']) == ('p:77/task-38', 'p:77'), inbox
+	assert (inbox['beef0000']['nid'], inbox['beef0000']['dst_nid']) == (f's:{cid}:{kid_id}', 'p:77'), inbox
+	twin = {'nid': 'p:5', 'name': 'web', 'state': 'work', 'since': tq - 999, 'children': []}  # same folder, same name
+	sub = {'nid': f's:{cid}:{kid_id}', 'name': 'sub', 'state': 'work', 'since': tq - 99, 'children': []}
+	agy = {'nid': 'p:77', 'name': 'web', 'state': 'work', 'since': tq - 999, 'children': [sub]}
+	own = {'ts': tq - 30, 'kind': 'tool', 'src': 'web', 'text': 'Read: a', 'nid': 'p:5', 'host': HOST}
+	q_ev = [own, *inbox.values()]
+
+	def rows_of(fl):
+		return heads(fl[0]), *(next(ln for ln in fl if x in ln) for x in ('Inspect keys', 'survey done'))
+
+	h1, task, kid_row = rows_of(flow_diagram(q_ev, [(HOST, [twin, agy])], 100, 10, False, 0))
+	assert len(h1) == 3 and task.index('◀') == h1[1] and kid_row.index('»') == h1[2], (h1, task, kid_row)
+	assert kid_row.index('◀') == h1[1] and task[h1[-1] + 1 :].startswith('» task-38: Inspect keys'), task
+	# the next frame: the child conversation has ended and the sessions swapped places; the same rows follow
+	h2, task, kid_row = rows_of(flow_diagram(q_ev, [(HOST, [dict(agy, children=[]), twin])], 100, 10, False, 0))
+	assert len(h2) == 2 and task.index('◀') == h2[0] and task.index('»') == h2[-1] + 1, (h2, task)
+	assert kid_row.index('◀') == h2[0] and kid_row[h2[-1] + 1 :].startswith('» beef0000: survey done'), kid_row
+	# both ends gone: no arrow at all, never one on the namesake's lane
+	h3, task, kid_row = rows_of(flow_diagram(q_ev, [(HOST, [twin])], 100, 10, False, 0))
+	assert not set('◀▶»') & set(task[: h3[-1] + 2] + kid_row[: h3[-1] + 2]), (task, kid_row)
+	# a sender that ended never takes the lane of a live subagent of the same type
+	gp = {'nid': 's:5:b', 'name': 'general-purpose', 'state': 'work', 'since': tq - 99, 'children': []}
+	said_a = dict(own, ts=tq - 5, kind='msg', src='general-purpose', dst='web', text='from a', nid='s:5:a')
+	gp_ev = [own, said_a, dict(own, ts=tq - 4, src='general-purpose', nid='s:5:b')]
+	f4 = flow_diagram(gp_ev, [(HOST, [dict(twin, children=[gp])])], 100, 10, False, 0)
+	h4, row = heads(f4[0]), next(ln for ln in f4 if 'from a' in ln)
+	assert row.index('◀') == h4[0] and row[h4[-1] + 1 :].startswith('» general-purpose: from a'), f4
 	assert mesh_flow([('h', {'tree': []}, True)], gev, []) == gev, 'nothing changes without shared-compute'
 	assert mesh_targets('claude:bbbb@n2', sc_sessions) == [('bbbb2222', 'claude@n2')]
 	assert [x for x, _ in mesh_targets('all', sc_sessions, 'aaaa1111')] == ['bbbb2222']
@@ -4586,11 +4661,14 @@ def selftest():
 		VIEW['lanes'] = force
 		fl = flow_diagram(sweep, [('h', [lead9])], w, hh, False, 0)
 		assert len(fl) <= hh and all(visible_len(ln) <= w for ln in fl), (force, w, fl)
+		hd = heads(fl[0])
 		for i, ln in enumerate(fl[2:]):
 			for c, ch in enumerate(ln):
 				if ch in '▶◀' and ln[c - 1 if ch == '▶' else c + 1 : c if ch == '▶' else c + 2] in ('╌', '─'):
+					if c == hd[-1] + 1:  # a peer with no lane: the pane edge
+						continue
 					life = [r[c : c + 1] for r in fl[2:][max(0, i - 1) : i] + fl[2:][i + 1 : i + 2]]
-					assert fl[0][c : c + 1].strip() and (set('│' + ''.join(marks)) & set(life) or i == 0), (w, c, fl)
+					assert c in hd and (set('│' + ''.join(marks)) & set(life) or i == 0), (w, c, fl)
 	VIEW['lanes'] = False
 	# the inspector shows the inspected agent's own calls in its spare rows
 	insp = render_graph({**gdata, 'events': gev}, {}, 120, 34, False, sel='p:1').split('\n')

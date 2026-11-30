@@ -30,6 +30,7 @@
 - Short usage checks that other tools run, such as `agy -p /credits`, no longer show up as sessions.
 - Detached agents started by a Claude Code session now nest under that session instead of showing as top-level sessions.
 - A headless agent that a session started stays listed while it waits, instead of disappearing until it works again.
+- Message arrows in the graph's flow stay on their agents' lanes when lanes come and go. A message from or to an agent with no lane, such as an Antigravity background task, ends at the edge of the lanes with its name.
 
 ## [0.2.1] - 02:06 CET 29-11-2026
 

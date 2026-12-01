@@ -426,7 +426,9 @@ def classify_tool_event(name, args, ts=None):
 	short = re.split(r'__|\.', str(name or 'tool'))[-1]
 	low = short.lower()
 	ts_val = float(ts) if ts is not None else 0.0
-	mesh_name = 'shared-compute' in str(name) or 'shared_compute' in str(name)
+	mesh_name = any(
+		re.sub(r'^mcp[-_]', '', s) in ('shared-compute', 'shared_compute') for s in re.split(r'__|\.', str(name))
+	)
 	cmd = i.get('command') or i.get('cmd') or i.get('CommandLine')
 	cmd = ' '.join(map(str, cmd)) if isinstance(cmd, list) else cmd
 	sent = mesh_send(cmd) if isinstance(cmd, str) and 'shared-compute' in cmd else None
@@ -1803,7 +1805,10 @@ def vibe_usage(sessions, table=None, vibe_dir=None):
 				seen = set()
 				while cur > 1 and cur not in seen:
 					seen.add(cur)
-					pid_to_sid[cur] = sid
+					prev = pid_to_sid.get(cur)
+					# a subagent's lock shares its parent's process: the top-level session keeps the pid
+					if prev is None or (prev.startswith('child-') and not sid.startswith('child-')):
+						pid_to_sid[cur] = sid
 					pi = table.get(cur)
 					cur = pi['ppid'] if pi else 0
 			except Exception:
@@ -4131,6 +4136,8 @@ def selftest():
 		(vdir / 'active').mkdir(parents=True)
 		(vdir / 'unified').mkdir(parents=True)
 		(vdir / 'active' / 'v-root.lock.json').write_text(json.dumps({'process_id': 51, 'session_id': 'v-root'}))
+		# sorts after v-root: a child lock sharing the pid must not steal it
+		(vdir / 'active' / 'z-child.lock.json').write_text(json.dumps({'process_id': 51, 'session_id': 'child-z'}))
 		(vdir / 'unified' / '.session-index.json').write_text(
 			json.dumps(
 				{
@@ -4164,6 +4171,7 @@ def selftest():
 		vsess = [{'pid': 50, 'letter': 'V', 'tok': {}, 'model': 'vibe-rs', 'state': 'idle'}]
 		vsubs = vibe_usage(vsess, {50: {'ppid': 1}, 51: {'ppid': 50}}, vdir)
 		assert vsess[0]['model'] == 'mistral-large-4' and vsess[0]['tok']['in'] == 400 and vsess[0]['has_transcript']
+		assert vsess[0].get('session_id') == 'v-root', 'a child lock sharing the pid must not steal it'
 		vd = discover_subagents(vsess[0], {'vibe_subs': vsubs})
 		assert len(vd) == 1 and vd[0]['type'] == 'worker' and vd[0]['state'] == 'work'
 		# a session's journal logs its tool calls as flow events
@@ -4239,6 +4247,7 @@ def selftest():
 		ms = classify_tool_event('mcp_shared_compute.send', {'target': 'vibe@pc', 'text': 'hi'}, 16)
 		assert ms['kind'] == 'msg' and ms.get('mesh') and ms['dst'] == 'vibe@pc' and ms['text'] == 'hi', ms
 		assert classify_tool_event('mcp_shared_compute.read_inbox', {}, 17)['kind'] == 'tool'
+		assert classify_tool_event('shared_compute_helper.message', {'to': 'x'})['kind'] == 'tool'
 		cur_f = Path(td) / 'cur.jsonl'
 		cur_f.write_text(
 			J({'role': 'user', 'message': {'content': [{'type': 'text', 'text': '<user_query>\nadd mode'}]}})

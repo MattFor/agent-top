@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- A Mistral Vibe subagent's lockfile shares its parent's process; the top-level session's lock now keeps the pid, so a running Vibe subagent nests under its parent as a card instead of relabelling the parent. (Announced in v0.4.1, actually in this release.)
+- shared-compute tool detection matches whole name segments, so a similarly named tool is no longer mistaken for a mesh send.
+
 ## [0.4.1] - 01:48 CET 01-12-2026
 
 ### Fixed

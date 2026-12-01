@@ -390,9 +390,21 @@ def block_brief(b, cap=50):
 	return None
 
 
-SPAWN_TOOLS = {'agent', 'task', 'spawn_agent', 'invoke_subagent', 'swarm', 'run_workflow', 'subagent'}
+SPAWN_TOOLS = {
+	'agent',
+	'task',
+	'spawn_agent',
+	'invoke_subagent',
+	'swarm',
+	'run_workflow',
+	'subagent',
+	'spawn',
+	'start_agent',
+}
 MSG_TOOLS = {'sendmessage', 'send_message', 'send_input', 'send_mail', 'post_message'}
-WAIT_TOOLS = {'wait', 'wait_agent', 'manage_subagents', 'taskstop', 'close_agent'}
+WAIT_TOOLS = {'wait', 'wait_agent', 'manage_subagents', 'taskstop', 'close_agent', 'interrupt'}
+# last segment of a shared-compute MCP tool's dotted name, e.g. mcp_shared_compute.send
+MESH_SEND_TOOLS = {'send', 'reply', 'message'}
 WRITE_KEYS = ('content', 'new_string', 'new_source', 'file_text', 'CodeContent', 'ReplacementContent')
 MAX_EVENTS = 100
 EVENT_TEXT = 160
@@ -408,9 +420,13 @@ def classify_tool_event(name, args, ts=None):
 		except Exception:
 			pass
 	i = args if isinstance(args, dict) else {}
-	short = str(name or 'tool').split('__')[-1]
+	# MCP-style (a__b__c) and Vibe-style (a.b.c) tool names classify by their last segment
+	short = re.split(r'__|\.', str(name or 'tool'))[-1]
 	low = short.lower()
 	ts_val = float(ts) if ts is not None else 0.0
+	mesh_name = any(
+		re.sub(r'^mcp[-_]', '', s) in ('shared-compute', 'shared_compute') for s in re.split(r'__|\.', str(name))
+	)
 	cmd = i.get('command') or i.get('cmd') or i.get('CommandLine')
 	cmd = ' '.join(map(str, cmd)) if isinstance(cmd, list) else cmd
 	sent = mesh_send(cmd) if isinstance(cmd, str) and 'shared-compute' in cmd else None
@@ -432,15 +448,36 @@ def classify_tool_event(name, args, ts=None):
 			or i.get('nickname')
 			or short
 		)
-		txt = i.get('description') or i.get('Prompt') or i.get('prompt') or i.get('brief') or i.get('Description') or ''
+		txt = (
+			i.get('description')
+			or i.get('Prompt')
+			or i.get('prompt')
+			or i.get('brief')
+			or i.get('Description')
+			or i.get('message')
+			or i.get('task')
+			or ''
+		)
 		return {'ts': ts_val, 'kind': 'spawn', 'dst': oneline(dst, 24), 'text': oneline(txt, EVENT_TEXT)}
-	if sent or low in MSG_TOOLS:
+	if sent or low in MSG_TOOLS or (mesh_name and low in MESH_SEND_TOOLS):
 		dst, txt = sent or (
-			i.get('to') or i.get('recipient') or i.get('Recipient') or i.get('target') or i.get('id') or 'peer',
-			i.get('summary') or i.get('message') or i.get('Message') or i.get('input') or i.get('content') or '',
+			i.get('to')
+			or i.get('recipient')
+			or i.get('Recipient')
+			or i.get('target')
+			or i.get('id')
+			or i.get('reply_to')
+			or 'peer',
+			i.get('summary')
+			or i.get('message')
+			or i.get('Message')
+			or i.get('input')
+			or i.get('content')
+			or i.get('text')
+			or '',
 		)
 		# shared-compute addresses sessions on any machine: keep the whole target to match them by later
-		mesh = bool(sent) or 'shared-compute' in str(name) or 'shared_compute' in str(name)
+		mesh = bool(sent) or mesh_name
 		ev = {'ts': ts_val, 'kind': 'msg', 'dst': oneline(dst, 80 if mesh else 24), 'text': oneline(txt, EVENT_TEXT)}
 		# Claude Code reaches another session through a socket named by that session's pid
 		sock = re.fullmatch(r'uds:.*/(\d+)\.sock', str(dst))
@@ -452,7 +489,7 @@ def classify_tool_event(name, args, ts=None):
 	if low in WAIT_TOOLS:
 		dst = i.get('id') or i.get('task_id') or i.get('Action') or i.get('action') or ''
 		return {'ts': ts_val, 'kind': 'wait', 'dst': oneline(dst, 24), 'text': oneline(short, 40)}
-	brief = block_brief({'type': 'tool_use', 'name': name, 'input': i}, EVENT_TEXT)
+	brief = block_brief({'type': 'tool_use', 'name': short, 'input': i}, EVENT_TEXT)
 	if not brief:
 		raw_arg = next((x for x in str(args or '').splitlines() if x.strip()), '')
 		brief = oneline(f'{short}: {raw_arg}' if raw_arg else short, EVENT_TEXT)
@@ -1697,12 +1734,16 @@ def vibe_journal_events(sid, base):
 					if isinstance(req, dict) and req.get('type') in ('runtime_builtin_tool_call', 'tool'):
 						call = req.get('call')
 						if isinstance(call, dict) and call.get('name'):
-							name = str(call['name']).split('.')[-1]
+							name = str(call['name'])
 							push_event(events, classify_tool_event(name, call.get('arguments'), ts))
 							args = call.get('arguments')
 							st['doing'] = (
 								block_brief(
-									{'type': 'tool_use', 'name': name, 'input': args if isinstance(args, dict) else {}}
+									{
+										'type': 'tool_use',
+										'name': name.rsplit('.', 1)[-1],
+										'input': args if isinstance(args, dict) else {},
+									}
 								)
 								or st['doing']
 							)
@@ -1868,7 +1909,9 @@ def vibe_usage(sessions, table=None, vibe_dir=None):
 			if jv.get('events') or jv.get('turn'):
 				a['has_transcript'] = True
 				a['tok'] = {'events': jv['events'], 'doing': jv.get('doing'), 'prompt': jv.get('prompt')}
-				a['state'] = vibe_state(None, jv.get('turn'), jv.get('mtime') or 0, time.time(), alive=sid in alive_sids)
+				a['state'] = vibe_state(
+					None, jv.get('turn'), jv.get('mtime') or 0, time.time(), alive=sid in alive_sids
+				)
 	return sub_index
 
 
@@ -2404,7 +2447,7 @@ def poll_remote(remote):
 		REMOTE_DATA[name] = {'status': 'offline', 'err': msg, 'data': prev.get('data'), 'at': time.time()}
 
 
-def mesh_json(*args):
+def mesh_json(*args, timeout=2):
 	"""A shared-compute read command's JSON list, or None when it is missing or its daemon is down; never starts one."""
 	if not shutil.which('shared-compute'):
 		return None
@@ -2414,7 +2457,7 @@ def mesh_json(*args):
 			stdin=subprocess.DEVNULL,
 			capture_output=True,
 			text=True,
-			timeout=2,
+			timeout=timeout,
 			check=False,
 			env={**os.environ, 'SHARED_COMPUTE_NO_AUTOSTART': '1'},
 		)
@@ -2425,7 +2468,7 @@ def mesh_json(*args):
 
 
 def mesh_poll(sessions=True):
-	MESH['traffic'] = mesh_json('traffic', '--since', '3600') or []
+	MESH['traffic'] = mesh_json('traffic', '--since', '86400', timeout=8) or []  # a day, so earlier messages still draw
 	if sessions:
 		MESH['sessions'] = mesh_json('sessions', '--all') or []
 
@@ -2746,7 +2789,8 @@ def mesh_flow(hosts, events, sessions):
 
 	Each message in any host's traffic (deduplicated by id) becomes a msg event from its sender's lane to each
 	delivered session's lane; a transcript send the traffic already holds is dropped, one it does not yet hold
-	points at the sessions its target names. `to` is the target lane, None when that session is not shown."""
+	points at the sessions its target names. A message whose sender has no lane still marks each delivered session
+	that has one, as incoming. `to` is the target lane, None when that session is not shown."""
 	lane, sid_of = {}, {}
 
 	def walk(n, h, root):
@@ -2765,7 +2809,11 @@ def mesh_flow(hosts, events, sessions):
 		for m in hdata.get('mesh') or ():
 			if isinstance(m, dict) and m.get('id'):
 				got = msgs.setdefault(m['id'], dict(m, delivered=[]))
-				got['delivered'] += [x for x in m.get('delivered') or () if x not in got['delivered']]
+				have = {str(x.get('id')) for x in got['delivered'] if isinstance(x, dict)}
+				for x in m.get('delivered') or ():
+					if isinstance(x, dict) and str(x.get('id')) not in have:
+						have.add(str(x.get('id')))
+						got['delivered'].append(x)
 
 	def key(sid):
 		h, n = lane[sid]
@@ -2773,12 +2821,10 @@ def mesh_flow(hosts, events, sessions):
 
 	out, sent = [], []
 	for m in msgs.values():
-		src = str((m.get('from_session') or {}).get('id') or '')
-		if src not in lane:  # no lifeline to start from
-			continue
-		h, n = lane[src]
+		fs = m.get('from_session')
+		fs = fs if isinstance(fs, dict) else {}
+		src = str(fs.get('id') or '')
 		ts, text = (m.get('ts_ms') or 0) / 1000, oneline(m.get('preview'), EVENT_TEXT)
-		sent.append((src, ts, text[:24]))
 		tg = m.get('target') or {}
 		who = ':'.join(x for x in (tg.get('agent'), tg.get('session')) if x)
 		label = f'{who}@{tg["node"]}' if tg.get('node') else who or 'all'
@@ -2787,6 +2833,31 @@ def mesh_flow(hosts, events, sessions):
 			for x in m['delivered']
 			if isinstance(x, dict) and x.get('id') != src
 		]
+		if src not in lane:
+			# no lifeline to start from: still mark what each delivered session that is shown received
+			flab = ':'.join(x for x in (fs.get('agent'), str(fs.get('id') or '')[:8]) if x)
+			if m.get('from_node'):
+				flab = f'{flab}@{m["from_node"]}' if flab else str(m['from_node'])
+			for sid, _lab in to:
+				if sid in lane:
+					h2, n2 = lane[sid]
+					out.append(
+						{
+							'ts': ts,
+							'kind': 'msg',
+							'src': flab or 'mesh',
+							'dst': flab or 'mesh',
+							'text': text,
+							'host': h2,
+							'nid': n2.get('nid'),
+							'pid': n2.get('pid'),
+							'to': None,
+							'incoming': True,
+						}
+					)
+			continue
+		h, n = lane[src]
+		sent.append((src, ts, text[:24]))
 		for sid, lab in to or [('', label)]:
 			ev = {'ts': ts, 'kind': 'msg', 'src': n.get('name') or '?', 'dst': lab, 'text': text, 'host': h}
 			out.append(dict(ev, nid=n.get('nid'), pid=n.get('pid'), to=key(sid) if sid in lane else None))
@@ -4123,6 +4194,17 @@ def selftest():
 			)
 			+ J(
 				{
+					'type': 'action_intent',
+					'payload': {
+						'request': {
+							'type': 'runtime_builtin_tool_call',
+							'call': {'name': 'agents.spawn', 'arguments': {'name': 'researcher', 'message': 'scan io'}},
+						}
+					},
+				}
+			)
+			+ J(
+				{
 					'type': 'projection_delta',
 					'payload': {'delta': [{'op': 'set_envelope', 'state': {'latestTurn': {'status': 'in_progress'}}}]},
 				}
@@ -4132,7 +4214,8 @@ def selftest():
 		vibe_usage(vsess2, {50: {'ppid': 1}, 51: {'ppid': 50}}, vdir)
 		evs = vsess2[0]['tok'].get('events') or []
 		assert any(e['kind'] == 'tool' and e['text'] == 'bash: ls' for e in evs), evs
-		assert vsess2[0]['tok'].get('doing') == 'bash: ls' and vsess2[0]['tok'].get('prompt') == 'fix the logs'
+		assert any(e['kind'] == 'spawn' and e['dst'] == 'researcher' and e['text'] == 'scan io' for e in evs), evs
+		assert vsess2[0]['tok'].get('doing') == 'spawn' and vsess2[0]['tok'].get('prompt') == 'fix the logs'
 		# a turn in progress with a fresh journal means work; the stale index alone does not
 		assert vsess2[0]['state'] == 'work'
 		old = time.time() - 3600
@@ -4151,6 +4234,14 @@ def selftest():
 		assert classify_tool_event('invoke_subagent', {'Role': 'Researcher', 'Prompt': 'scan'}, 11)['kind'] == 'spawn'
 		assert classify_tool_event('wait_agent', {'id': 'a1'}, 12)['kind'] == 'wait'
 		assert classify_tool_event('Read', {'file_path': '/x/a.py'}, 13)['kind'] == 'tool'
+		# Vibe's dotted tool names classify by their last segment
+		sp = classify_tool_event('agents.spawn', {'name': 'researcher', 'message': 'scan io'}, 14)
+		assert sp['kind'] == 'spawn' and sp['dst'] == 'researcher' and sp['text'] == 'scan io', sp
+		assert classify_tool_event('agents.interrupt', {'id': 'a1'}, 15)['kind'] == 'wait'
+		ms = classify_tool_event('mcp_shared_compute.send', {'target': 'vibe@pc', 'text': 'hi'}, 16)
+		assert ms['kind'] == 'msg' and ms.get('mesh') and ms['dst'] == 'vibe@pc' and ms['text'] == 'hi', ms
+		assert classify_tool_event('mcp_shared_compute.read_inbox', {}, 17)['kind'] == 'tool'
+		assert classify_tool_event('shared_compute_helper.message', {'to': 'x'})['kind'] == 'tool'
 		cur_f = Path(td) / 'cur.jsonl'
 		cur_f.write_text(
 			J({'role': 'user', 'message': {'content': [{'type': 'text', 'text': '<user_query>\nadd mode'}]}})
@@ -4698,6 +4789,7 @@ def selftest():
 		}
 
 	green = sc_msg('m1', 'aaaa1111', ['bbbb2222'], 'build is   green', 9)
+	afar = sc_msg('m3', 'dddd4444', ['bbbb2222'], 'from afar', 7)
 	sc_hosts = [
 		(
 			'alpha',
@@ -4706,13 +4798,24 @@ def selftest():
 				'mesh': [
 					green,
 					sc_msg('m2', 'aaaa1111', ['cccc3333'], 'nobody home', 8),
-					sc_msg('m3', 'dddd4444', ['bbbb2222'], 'from afar', 7),
+					afar,
 					sc_msg('m4', None, ['bbbb2222'], 'from a shell', 6),
 				],
 			},
 			True,
 		),
-		('beta', {'tree': [sc_far], 'mesh': [dict(green, direction='in', delivered=green['delivered'])]}, False),
+		# two hosts report the same message ids, delivered entries differing only by an extra field
+		(
+			'beta',
+			{
+				'tree': [sc_far],
+				'mesh': [
+					dict(green, direction='in', delivered=[{**d, 'read': True} for d in green['delivered']]),
+					dict(afar, direction='in', delivered=[{**d, 'read': True} for d in afar['delivered']]),
+				],
+			},
+			False,
+		),
 	]
 	sc_sessions = [
 		{'node': 'n1', 'agent': 'claude', 'id': 'aaaa1111'},
@@ -4731,7 +4834,11 @@ def selftest():
 	assert [e['to'] for e in by_text['build is green']] == [('beta', 'p:20')], 'one arrow, deduplicated across hosts'
 	assert by_text['build is green'][0]['nid'] == 'p:10' and by_text['build is green'][0]['host'] == 'alpha'
 	assert by_text['nobody home'][0]['to'] is None and by_text['nobody home'][0]['dst'] == 'claude@n2'
-	assert 'from afar' not in by_text and 'from a shell' not in by_text, 'no sender lane, no arrow'
+	# a sender with no lane still marks the delivered session that is shown, as an incoming message, once
+	inc = {e['text']: e for e in flow_ev if e.get('incoming')}
+	assert inc['from afar']['nid'] == 'p:20' and inc['from afar']['to'] is None, inc
+	assert inc['from afar']['dst'] == 'claude:dddd4444@n1' and inc['from a shell']['dst'] == 'n1', inc
+	assert len(by_text['from afar']) == 1, by_text['from afar']
 	assert [e['to'] for e in by_text['tests pass']] == [('beta', 'p:20')] and 'to' not in by_text['team chat'][0]
 	stale_ev = mesh_flow(sc_hosts, [dict(said, ts=tsc - 7200, dst='claude@n2', text='old news')], sc_sessions)
 	assert [e['to'] for e in stale_ev if e['text'] == 'old news'] == [None], 'an old send keeps no lane'

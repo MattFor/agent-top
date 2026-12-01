@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Mistral Vibe sessions show their agent traffic in the graph's flow: an `agents.spawn` call gets a spawn mark naming the child and its task, and `agents.send_message` or a shared-compute send (shell command or MCP tool) gets a message mark.
+- A shared-compute message whose sender is no longer running still shows on the receiving session's lane, and the flow reads a day of traffic instead of an hour.
+
 ### Fixed
 
 - A Mistral Vibe session no longer flips to idle while it is still generating: an in-progress journal turn stays busy as long as the session's lockfile process is alive, even when the journal is quiet for minutes.

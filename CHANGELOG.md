@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- A Mistral Vibe subagent shares its parent's process, and its lockfile could win the pid-to-session map, relabelling the parent's card with the child's session id so the child never nested. The top-level session's lockfile now keeps the pid, and a running Vibe subagent nests under its parent as a card.
+
 ## [0.4.0] - 01:32 CET 01-12-2026
 
 ### Added

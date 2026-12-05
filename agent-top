@@ -1995,6 +1995,21 @@ def has_active(node):
 	return any(has_active(ch) for ch in node.get('children', ()))
 
 
+def tally(roots):
+	"""Agents (subagents included, model rows not) in a tree, as {'count', 'work', 'wait'}."""
+	out = {'count': 0, 'work': 0, 'wait': 0}
+	stack = list(roots)
+	while stack:
+		n = stack.pop()
+		stack.extend(n.get('children', ()))
+		if n.get('letter') == 'L' and not n.get('nid'):
+			continue
+		out['count'] += 1
+		if n.get('state') in ('work', 'wait'):
+			out[n['state']] += 1
+	return out
+
+
 def flatten_tree(roots, active_only=False, collapsed=None):
 	"""Flatten nested agent/subagent tree into render rows with proper ├─ / └─ / │  connectors."""
 	collapsed = collapsed or set()
@@ -2379,9 +2394,7 @@ def scan(sync=False):
 		'mesh': MESH['traffic'],
 		'rows': ['HEAD'] + (flatten_tree(tree) if tree else ['no live sessions']),
 		'foot': foot,
-		'count': len(agents),
-		'work': sum(a['state'] == 'work' for a in agents),
-		'wait': sum(a['state'] == 'wait' for a in agents),
+		**tally(tree),
 		'in': total_in,
 		'out': total_out,
 	}
@@ -4554,6 +4567,27 @@ def selftest():
 		'in': 1200,
 		'out': 300,
 	}
+	# the header counts subagents too, but not a model row
+	t_tree = [
+		{
+			'nid': 'p:1',
+			'letter': 'C',
+			'state': 'idle',
+			'children': [
+				{
+					'nid': 's:a:1',
+					'letter': 'A',
+					'state': 'work',
+					'children': [
+						{'nid': 's:a:2', 'letter': 'A', 'state': 'wait', 'children': []},
+					],
+				},
+				{'letter': 'L', 'state': 'work', 'children': []},
+			],
+		},
+		{'nid': 'p:2', 'letter': 'L', 'state': 'work', 'children': []},
+	]
+	assert tally(t_tree) == {'count': 4, 'work': 2, 'wait': 1}, tally(t_tree)
 	out = render(data, 64, 10, False).split('\n')
 	assert len(out) == 10 and out[1].endswith('opus-5-5 xhigh ultracode 1:05') and len(out[1]) == 64
 	assert out[2] == '· C Fix bug m 0:05' and out[3] == '· A find x' and out[4] == '  → Bash: x'

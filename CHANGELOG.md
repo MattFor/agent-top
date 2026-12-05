@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- The header counts running subagents too, so `live`, `work` and `wait` match the rows in the list. Before, only top-level sessions were counted.
+
 ## [0.4.2] - 01:53 CET 01-12-2026
 
 ### Fixed

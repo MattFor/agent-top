@@ -228,6 +228,10 @@ def cpu_percent(pid, table, now=None):
 
 
 ANSI_RE = re.compile(r'\033\[[0-9;]*m')
+# Text from transcripts, the mesh and remote hosts must not drive the terminal (OSC 52 sets the clipboard in tmux).
+CTRL_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]')
+# The same in a drawn line, where only the colour codes are allowed through.
+LINE_CTRL_RE = re.compile(r'\033(?!\[[0-9;]*m)|[\x00-\x1a\x1c-\x1f\x7f-\x9f]')
 
 
 @functools.cache
@@ -243,6 +247,7 @@ def visible_len(s):
 
 
 def truncate(s, width):
+	s = LINE_CTRL_RE.sub(' ', s)
 	if visible_len(s) <= width:
 		return s
 	out = ''
@@ -358,7 +363,7 @@ def model_short(s):
 
 
 def oneline(s, cap=50):
-	s = ' '.join(str(s or '').split())
+	s = ' '.join(CTRL_RE.sub(' ', str(s or '')).split())
 	return s if len(s) <= cap else s[: cap - 1].rstrip() + '…'
 
 
@@ -3944,6 +3949,9 @@ def selftest():
 	assert visible_len('\033[32mabc\033[0m') == 3 and visible_len('界a') == 3
 	assert truncate('\033[32mabcdef\033[0m', 4) == '\033[32mabc…\033[0m' and truncate('界abc', 3) == '界…'
 	assert visible_len(pad_to('\033[32mhi\033[0m', 6)) == 6
+	# stored text never drives the terminal: control characters become spaces, own colour codes stay
+	assert oneline('a\033]52;c;eA==\a\r\x9b2Jb') == 'a ]52;c;eA== 2Jb'
+	assert truncate('\033[32ma\033]0;T\a\r\x9b2J\033[31b\033[0m', 99) == '\033[32ma ]0;T   2J [31b\033[0m'
 	assert clock(5) == '0:05' and clock(3725) == '1:02:05' and clock(90061) == '1d 01:01:01' and clock(-3) == '0:00'
 	assert dur(4320) == '1h12' and dur(3 * 86400 + 20 * 3600) == '3d20h' and dur(90) == '1m'
 	fake = {10: {'ppid': 1, 'ticks': 7}, 11: {'ppid': 10, 'ticks': 5}, 12: {'ppid': 11, 'ticks': 3}}
@@ -4746,6 +4754,20 @@ def selftest():
 	# the inspector's recent calls take their lane's colour from the flow: the same line looks the same in both
 	tinted = render_graph({**gdata, 'events': two}, {}, 120, 34, True, sel='p:1')
 	assert tinted.count(f'\033[2m{LANE_COLORS[0]}: root-only') == 2, tinted
+	# a hostile topic, activity, remote host or flow event reaches the screen without its control sequences
+	osc = '\033]52;c;ZWNobyBoaQ==\a\r\x9b2J'
+	bad = {
+		**data,
+		'rows': [*data['rows'][:2], {**data['rows'][2], 'topic': osc}, sub, {'kind': 'activity', 'text': osc}],
+	}
+	for frame in (
+		render(bad, 64, 10, True),
+		render_split(
+			data, {'pc': {'status': 'ok', 'data': {**bad, 'host': 'pc' + osc}}}, 120, 10, True, layout='stack'
+		),
+		render_graph({**gdata, 'events': [{**two[0], 'text': osc}]}, {}, 120, 34, True, sel='p:1'),
+	):
+		assert ']52;c;' in frame and '\033[' in frame and not LINE_CTRL_RE.search(frame.replace('\n', '')), repr(frame)
 	# both logs scroll back from a copy, so newer events do not move them; End (offset 0) is live again
 	steps = [{**two[0], 'ts': tnow - 100 + i, 'text': f'Bash: step{i}'} for i in range(40)]
 	newer = [*steps, {**two[0], 'ts': tnow, 'text': 'Bash: step40'}]

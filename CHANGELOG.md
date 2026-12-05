@@ -1,10 +1,11 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.3] - 00:06 CET 06-12-2026
 
 ### Fixed
 
 - The header counts running subagents too, so `live`, `work` and `wait` match the rows in the list. Before, only top-level sessions were counted.
+- Control characters in topics, file names, mesh messages and remote hosts no longer reach the terminal.
 
 ## [0.4.2] - 01:53 CET 01-12-2026
 
@@ -123,6 +124,7 @@
 
 - Cursor sessions started as `agent` (not `cursor-agent`) are listed.
 
+[0.4.3]: https://github.com/MattFor/agent-top/releases/tag/v0.4.3
 [0.4.2]: https://github.com/MattFor/agent-top/releases/tag/v0.4.2
 [0.4.1]: https://github.com/MattFor/agent-top/releases/tag/v0.4.1
 [0.4.0]: https://github.com/MattFor/agent-top/releases/tag/v0.4.0

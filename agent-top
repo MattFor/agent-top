@@ -381,11 +381,13 @@ def block_brief(b, cap=50):
 			or i.get('toolSummary')
 			or (clean_path(i['file_path']) if i.get('file_path') else '')
 			or (clean_path(i['Path']) if i.get('Path') else '')
+			or (clean_path(i['path']) if i.get('path') else '')
 			or i.get('pattern')
 			or i.get('url')
 			or i.get('query')
 			or i.get('skill')
 			or i.get('command')
+			or i.get('cmd')
 			or i.get('CommandLine')
 			or i.get('prompt')
 			or ''
@@ -404,17 +406,48 @@ SPAWN_TOOLS = {
 	'invoke_subagent',
 	'swarm',
 	'run_workflow',
+	'run_dynamic_workflow',
 	'subagent',
 	'spawn',
 	'start_agent',
 }
-MSG_TOOLS = {'sendmessage', 'send_message', 'send_input', 'send_mail', 'post_message'}
+MSG_TOOLS = {'sendmessage', 'send_message', 'send_input', 'send_mail', 'post_message', 'write_agent'}
 WAIT_TOOLS = {'wait', 'wait_agent', 'manage_subagents', 'taskstop', 'close_agent', 'interrupt'}
 # last segment of a shared-compute MCP tool's dotted name, e.g. mcp_shared_compute.send
 MESH_SEND_TOOLS = {'send', 'reply', 'message'}
 WRITE_KEYS = ('content', 'new_string', 'new_source', 'file_text', 'CodeContent', 'ReplacementContent')
 MAX_EVENTS = 100
 EVENT_TEXT = 160
+
+
+def ask_summary(args, fallback='question'):
+	"""Short label for a user-input or question tool call."""
+	if isinstance(args, str):
+		with contextlib.suppress(Exception):
+			parsed = json.loads(args)
+			if isinstance(parsed, dict):
+				args = parsed
+	if isinstance(args, dict):
+		qs = args.get('questions')
+		if isinstance(qs, list) and qs and isinstance(qs[0], dict):
+			txt = qs[0].get('title') or qs[0].get('question') or qs[0].get('header')
+			if txt:
+				return oneline(txt, 60)
+		txt = args.get('question') or args.get('title') or args.get('prompt') or args.get('message')
+		if txt:
+			return oneline(txt, 60)
+	return fallback
+
+
+def unwrap_tool(name, args):
+	"""Unwrap wrapper tools (Cursor CallDynamicTool, Antigravity call_mcp_tool) to (name, args)."""
+	i = args if isinstance(args, dict) else {}
+	if str(name or '') == 'CallDynamicTool' and i.get('toolName'):
+		return i['toolName'], i.get('arguments') or {}
+	if str(name or '') == 'call_mcp_tool' and i.get('ToolName'):
+		srv = i.get('ServerName') or ''
+		return (f'{srv}__{i["ToolName"]}' if srv else i['ToolName']), i.get('Arguments') or {}
+	return name, args
 
 
 def classify_tool_event(name, args, ts=None):
@@ -426,14 +459,20 @@ def classify_tool_event(name, args, ts=None):
 				args = parsed
 		except Exception:
 			pass
+	name, args = unwrap_tool(name, args)
 	i = args if isinstance(args, dict) else {}
-	# MCP-style (a__b__c) and Vibe-style (a.b.c) tool names classify by their last segment
-	short = re.split(r'__|\.', str(name or 'tool'))[-1]
+	# MCP-style (a__b__c), Vibe-style (a.b.c), and Copilot mesh tool names.
+	raw_name = str(name or 'tool')
+	short = re.split(r'__|\.', raw_name)[-1]
 	low = short.lower()
 	ts_val = float(ts) if ts is not None else 0.0
 	mesh_name = any(
-		re.sub(r'^mcp[-_]', '', s) in ('shared-compute', 'shared_compute') for s in re.split(r'__|\.', str(name))
+		re.sub(r'^mcp[-_]', '', s) in ('shared-compute', 'shared_compute') for s in re.split(r'__|\.', raw_name)
 	)
+	if raw_name.startswith('shared-compute-'):
+		short = raw_name.removeprefix('shared-compute-')
+		low = short.lower()
+		mesh_name = True
 	cmd = i.get('command') or i.get('cmd') or i.get('CommandLine')
 	cmd = ' '.join(map(str, cmd)) if isinstance(cmd, list) else cmd
 	sent = mesh_send(cmd) if isinstance(cmd, str) and 'shared-compute' in cmd else None
@@ -497,7 +536,7 @@ def classify_tool_event(name, args, ts=None):
 		dst = i.get('id') or i.get('task_id') or i.get('Action') or i.get('action') or ''
 		return {'ts': ts_val, 'kind': 'wait', 'dst': oneline(dst, 24), 'text': oneline(short, 40)}
 	brief = block_brief({'type': 'tool_use', 'name': short, 'input': i}, EVENT_TEXT)
-	if not brief:
+	if not brief or (brief == short and isinstance(args, str)):
 		raw_arg = next((x for x in str(args or '').splitlines() if x.strip()), '')
 		brief = oneline(f'{short}: {raw_arg}' if raw_arg else short, EVENT_TEXT)
 	# how much a write or edit puts in files, shown beside its tokens
@@ -512,21 +551,30 @@ def classify_tool_event(name, args, ts=None):
 
 KIND_MARKS = {'advise': '◆', 'msg': '»', 'spawn': '+', 'wait': '○'}
 TOOL_MARKS = (
-	('@', re.compile(r'web\w*|\w*fetch\w*|search_web|read_url_content|browser\w*', re.IGNORECASE)),
+	('@', re.compile(r'web\w*|\w*fetch\w*|search_web|read_url_content|browser\w*|\w*download\w*', re.IGNORECASE)),
 	(
 		'±',
 		re.compile(
-			r'edit|multiedit|write|notebookedit|apply_patch|str_replace\w*|create|\w*_file_content|'
-			r'(?:edit|write|create)_file|write_to_file|search_replace',
+			r'edit|multiedit|write|notebookedit|editnotebook|apply_patch|str_?replace\w*|create|delete(?:_file)?|'
+			r'\w*_file_content|(?:edit|write|create)_file|write_to_file|search_replace|\w*_write|\w*write_\w*',
 			re.IGNORECASE,
 		),
 	),
-	('$', re.compile(r'bash\w*|\w*shell\w*|exec_command|run_terminal_cmd|run_command|powershell', re.IGNORECASE)),
+	(
+		'$',
+		re.compile(
+			r'bash\w*|\w*_bash|\w*shell\w*|exec|exec_command|run_terminal_cmd|run_command|powershell|'
+			r'write_stdin|manage_task|read_terminal|command_status|send_command_input|run_job',
+			re.IGNORECASE,
+		),
+	),
 	(
 		'¶',
 		re.compile(
-			r'read|read_file|view|view_file|cat|glob|grep|grep_search|ls|list_dir|find_by_name|'
-			r'codebase_search|file_search|search_files|list_files',
+			r'read|read_file|read_resource|read_agent|read_document|view|view_file|view_file_outline|'
+			r'view_code_item|cat|glob|grep|rg|grep_search|ls|list_dir|find_by_name|codebase_search|'
+			r'semantic_?code_?search|semantic_?search|search_code_subagent|file_search|search_files|'
+			r'list_files|list_resources|list_agents|getdynamictools|get_file_contents|search_code|\w*_read',
 			re.IGNORECASE,
 		),
 	),
@@ -560,7 +608,11 @@ def event_mark(e):
 	if e.get('kind') in KIND_MARKS:
 		return KIND_MARKS[e['kind']]
 	name = (e.get('text') or '').split(':')[0]
-	return next((ch for ch, rx in TOOL_MARKS if rx.fullmatch(name)), '●')
+	for cand in (name, name.rsplit('-', 1)[-1]) if '-' in name else (name,):
+		hit = next((ch for ch, rx in TOOL_MARKS if rx.fullmatch(cand)), None)
+		if hit:
+			return hit
+	return '●'
 
 
 def mesh_send(cmd):
@@ -615,6 +667,7 @@ def token_sum(path):
 				'custom': None,
 				'prompt': None,
 				'doing': None,
+				'error': False,
 				'events': [],
 			}
 		with open(p, 'rb') as f:
@@ -639,6 +692,7 @@ def token_sum(path):
 					st['prompt'] = d.get('lastPrompt') or st['prompt']
 				elif kind == 'user' and not d.get('isMeta'):
 					st['doing'] = None
+					st['error'] = False
 					c = (d.get('message') or {}).get('content')
 					if isinstance(c, str) or any(isinstance(x, dict) and x.get('type') == 'text' for x in c or ()):
 						st['ultra'] = False
@@ -659,9 +713,13 @@ def token_sum(path):
 					st['effort'] = (prm.get('output_config') or {}).get('effort') or st['effort']
 				if kind != 'assistant':
 					continue
+				if d.get('isApiErrorMessage'):
+					st['error'] = True
+					continue
 				m = d.get('message') or {}
 				if m.get('model') == '<synthetic>':
 					continue
+				st['error'] = False
 				st['model'] = m.get('model') or st['model']
 				st['effort'] = d.get('effort') or st['effort']
 				mid = m.get('id')
@@ -705,6 +763,7 @@ def token_sum(path):
 			'title': st['custom'] or st['ai'],
 			'prompt': st['prompt'],
 			'doing': st['doing'],
+			'error': st['error'],
 			'events': list(events),
 		}
 	except (OSError, ValueError):
@@ -735,6 +794,9 @@ def agy_tokens(path):
 				'children': {},
 				'pending_role': None,
 				'busy': False,
+				'waiting': None,
+				'error': False,
+				'changed': None,
 				'events': [],
 			}
 		with open(path, 'rb') as f:
@@ -760,6 +822,10 @@ def agy_tokens(path):
 						st['prompt'] = txt
 					st['doing'] = None
 					st['busy'] = True
+					st['waiting'] = None
+					st['error'] = False
+					if ts:
+						st['changed'] = ts
 				elif kind == 'PLANNER_RESPONSE':
 					in_t = int(d.get('input_tokens') or 0)
 					cache_t = int(d.get('cache_read_tokens') or 0)
@@ -772,6 +838,7 @@ def agy_tokens(path):
 					st['model'] = d.get('model') or st['model']
 					tcs = d.get('tool_calls') or []
 					st['pending_role'] = None
+					ask_tc = None
 					for tc in tcs:
 						if isinstance(tc, dict):
 							push_event(events, classify_tool_event(tc.get('name'), tc.get('args'), ts))
@@ -780,17 +847,45 @@ def agy_tokens(path):
 								st['pending_role'] = (
 									args.get('Role') or args.get('TypeName') or args.get('name') or tc.get('name')
 								)
-					if tcs and isinstance(tcs[-1], dict):
+							if tc.get('name') in ('ask_question', 'ask_user_question', 'request_user_input'):
+								ask_tc = tc
+					if ask_tc is not None:
+						st['waiting'] = ask_summary(ask_tc.get('args'))
+						st['doing'] = None
+						st['busy'] = True
+					elif tcs and isinstance(tcs[-1], dict):
 						tc = tcs[-1]
-						st['doing'] = block_brief({'type': 'tool_use', 'name': tc.get('name'), 'input': tc.get('args')})
+						uname, uargs = unwrap_tool(tc.get('name'), tc.get('args'))
+						st['doing'] = block_brief({'type': 'tool_use', 'name': uname, 'input': uargs})
+						st['waiting'] = (
+							(st['doing'] or 'approval') if status in ('WAITING', 'PENDING_APPROVAL') else None
+						)
+						st['busy'] = True
+					elif status in ('WAITING', 'PENDING_APPROVAL'):
+						st['waiting'] = 'approval'
 						st['busy'] = True
 					elif status == 'RUNNING':
 						st['busy'] = True
+						st['doing'] = None
+						st['waiting'] = None
+					elif status in ('ERROR', 'FAILED') or d.get('error'):
+						st['doing'] = None
+						st['busy'] = False
+						st['waiting'] = None
+						st['error'] = True
 					elif d.get('content') or status == 'DONE':
 						st['doing'] = None
 						st['busy'] = False
+						st['waiting'] = None
+						st['error'] = False
+					if ts:
+						st['changed'] = ts
 				elif kind == 'GENERIC':
 					st['busy'] = True
+					st['doing'] = None
+					st['waiting'] = None
+					if ts:
+						st['changed'] = ts
 					content = str(d.get('content') or '')
 					if any(tok in content for tok in ('conversationId', 'conversation_id', 'conversation://')):
 						# one invoke_subagent reports each child in its own GENERIC: keep the role until the next
@@ -798,6 +893,13 @@ def agy_tokens(path):
 						for cid in UUID_RE.findall(content):
 							if cid != self_cid:
 								children.setdefault(cid, st.get('pending_role') or 'sub')
+				elif kind == 'ERROR':
+					st['busy'] = False
+					st['doing'] = None
+					st['waiting'] = None
+					st['error'] = True
+					if ts:
+						st['changed'] = ts
 			except Exception:
 				pass
 		st['children'] = children
@@ -813,6 +915,9 @@ def agy_tokens(path):
 			'doing': st['doing'],
 			'start': st['start'],
 			'busy': st['busy'],
+			'waiting': st['waiting'],
+			'error': st['error'],
+			'changed': st['changed'],
 			'children': dict(children),
 			'events': list(events),
 		}
@@ -821,13 +926,25 @@ def agy_tokens(path):
 
 
 def cursor_tokens(path):
-	"""Incremental reader for Cursor Agent transcript jsonl (prompt + current tool)."""
+	"""Incremental reader for Cursor Agent transcript jsonl (prompt, tool calls, turn state)."""
 	key = 'cursor:' + str(path)
 	TOUCHED.add(key)
 	try:
+		mt = os.path.getmtime(path)
 		st = CACHE.get(key)
 		if not st or os.path.getsize(path) < st['size']:
-			st = {'size': 0, 'partial': b'', 'prompt': None, 'doing': None, 'events': []}
+			st = {
+				'size': 0,
+				'partial': b'',
+				'prompt': None,
+				'doing': None,
+				'busy': False,
+				'turn_ended': False,
+				'waiting': None,
+				'error': False,
+				'changed': None,
+				'events': [],
+			}
 		with open(path, 'rb') as f:
 			f.seek(st['size'])
 			chunk = f.read()
@@ -837,6 +954,14 @@ def cursor_tokens(path):
 		for raw in lines:
 			try:
 				d = json.loads(raw)
+				if d.get('type') == 'turn_ended':
+					st['busy'] = False
+					st['turn_ended'] = True
+					st['doing'] = None
+					st['waiting'] = None
+					st['error'] = d.get('status') == 'error'
+					st['changed'] = mt
+					continue
 				role = d.get('role')
 				blocks = (d.get('message') or {}).get('content') or []
 				if isinstance(blocks, str):
@@ -849,18 +974,48 @@ def cursor_tokens(path):
 							if txt:
 								st['prompt'] = txt
 					st['doing'] = None
+					st['busy'] = True
+					st['turn_ended'] = False
+					st['waiting'] = None
+					st['error'] = False
+					st['changed'] = mt
 				elif role == 'assistant':
+					st['busy'] = True
+					st['turn_ended'] = False
+					st['changed'] = mt
 					dblocks = [b for b in blocks if isinstance(b, dict)]
+					ask_b = None
 					for b in dblocks:
 						if b.get('type') in ('tool_use', 'server_tool_use'):
-							push_event(events, classify_tool_event(b.get('name'), b.get('input')))
-					if dblocks:
-						st['doing'] = block_brief(dblocks[-1])
+							push_event(events, classify_tool_event(b.get('name'), b.get('input'), mt))
+							uname, uargs = unwrap_tool(b.get('name'), b.get('input'))
+							if uname in ('AskQuestion', 'ask_user_question', 'ask_question'):
+								ask_b = uargs
+					if ask_b is not None:
+						st['waiting'] = ask_summary(ask_b)
+						st['doing'] = None
+					elif dblocks:
+						st['waiting'] = None
+						last_b = dblocks[-1]
+						if last_b.get('type') in ('tool_use', 'server_tool_use'):
+							uname, uargs = unwrap_tool(last_b.get('name'), last_b.get('input'))
+							st['doing'] = block_brief({'type': 'tool_use', 'name': uname, 'input': uargs})
+						else:
+							st['doing'] = block_brief(last_b)
 			except Exception:
 				pass
 		st['events'] = events
 		CACHE[key] = st
-		return {'prompt': st['prompt'], 'doing': st['doing'], 'events': list(events)}
+		return {
+			'prompt': st['prompt'],
+			'doing': st['doing'],
+			'busy': st['busy'],
+			'turn_ended': st['turn_ended'],
+			'waiting': st['waiting'],
+			'error': st['error'],
+			'changed': st['changed'],
+			'events': list(events),
+		}
 	except (OSError, ValueError):
 		return {}
 
@@ -880,6 +1035,11 @@ def rollout_tokens(path):
 				'limits': None,
 				'last': None,
 				'doing': None,
+				'turn': None,
+				'waiting': None,
+				'wait_id': None,
+				'error': False,
+				'changed': None,
 				'events': [],
 			}
 		with open(path, 'rb') as f:
@@ -900,26 +1060,91 @@ def rollout_tokens(path):
 				if kind == 'turn_context':
 					st['model'] = p.get('model', st['model'])
 					st['effort'] = p.get('effort') or p.get('reasoning_effort') or st['effort']
-				if kind == 'event_msg' and pt == 'token_count':
-					st['last'] = p.get('info') or {}
-					st['limits'] = p.get('rate_limits') or st['limits']
+				if kind == 'event_msg':
+					if pt == 'token_count':
+						st['last'] = p.get('info') or {}
+						st['limits'] = p.get('rate_limits') or st['limits']
+					elif pt == 'task_started':
+						st['turn'] = 'work'
+						st['waiting'] = None
+						st['wait_id'] = None
+						st['error'] = False
+						st['doing'] = None
+						if ts:
+							st['changed'] = ts
+					elif pt == 'task_complete':
+						st['turn'] = 'idle'
+						st['waiting'] = None
+						st['wait_id'] = None
+						st['error'] = False
+						st['doing'] = None
+						if ts:
+							st['changed'] = ts
+					elif pt == 'turn_aborted':
+						st['turn'] = 'idle'
+						st['waiting'] = None
+						st['wait_id'] = None
+						st['doing'] = None
+						reason = str(p.get('reason') or '').lower()
+						st['error'] = bool(
+							reason and reason not in ('interrupted', 'cancelled', 'canceled', 'user_cancelled')
+						)
+						if ts:
+							st['changed'] = ts
+					elif pt == 'error':
+						st['error'] = True
+						if ts:
+							st['changed'] = ts
 				if kind == 'response_item':
 					if pt in ('custom_tool_call', 'function_call'):
+						cname = p.get('name') or 'tool'
 						raw_in = p.get('input') or p.get('arguments') or ''
-						arg = next((x for x in str(raw_in).splitlines() if x.strip()), '')
-						st['doing'] = oneline(f"{p.get('name') or 'tool'}: {arg}" if arg else p.get('name') or 'tool')
-						push_event(events, classify_tool_event(p.get('name'), raw_in, ts))
+						if ts:
+							st['changed'] = ts
+						if cname in ('request_user_input_async', 'request_user_input', 'ask_user_question'):
+							st['waiting'] = ask_summary(raw_in, 'input')
+							st['wait_id'] = p.get('call_id')
+							st['doing'] = None
+						else:
+							arg = next((x for x in str(raw_in).splitlines() if x.strip()), '')
+							st['doing'] = oneline(f'{cname}: {arg}' if arg else cname)
+							st['waiting'] = None
+						push_event(events, classify_tool_event(cname, raw_in, ts))
 					elif pt in ('reasoning', 'message') or (pt and pt.endswith('_output')):
 						st['doing'] = None
+						if pt and pt.endswith('_output') and (not st['wait_id'] or p.get('call_id') == st['wait_id']):
+							st['waiting'] = None
+							st['wait_id'] = None
+						if ts:
+							st['changed'] = ts
 			except Exception:
 				pass
 		st['events'] = events
 		CACHE[key] = st
 	except OSError:
-		st = {'meta': {}, 'model': None, 'effort': None, 'limits': None, 'last': None, 'doing': None, 'events': []}
+		st = {
+			'meta': {},
+			'model': None,
+			'effort': None,
+			'limits': None,
+			'last': None,
+			'doing': None,
+			'turn': None,
+			'waiting': None,
+			'error': False,
+			'changed': None,
+			'events': [],
+		}
+	extra = {
+		'events': list(st['events']),
+		'turn': st.get('turn'),
+		'waiting': st.get('waiting'),
+		'error': st.get('error', False),
+		'changed': st.get('changed'),
+	}
 	last = st['last']
 	if not last:
-		return st['meta'], {'events': list(st['events'])}, st['model'], st['effort'], st['limits'], st['doing']
+		return st['meta'], extra, st['model'], st['effort'], st['limits'], st['doing']
 	usage = last.get('total_token_usage') or {}
 	return (
 		st['meta'],
@@ -929,7 +1154,7 @@ def rollout_tokens(path):
 			'out': int(usage.get('output_tokens', 0)),
 			'ctx': (last.get('last_token_usage') or {}).get('input_tokens'),
 			'window': last.get('model_context_window'),
-			'events': list(st['events']),
+			**extra,
 		},
 		st['model'],
 		st['effort'],
@@ -1395,6 +1620,10 @@ def live_claude(table):
 					'cwd': cwd,
 					'waiting': d.get('waitingFor'),
 					'api': api_billed(pid),
+					'log': str(candidates[0]) if candidates else '',
+					'changed': (d.get('statusUpdatedAt') or 0) / 1000 or mt,
+					'error': bool(tok.get('error')),
+					'turn_end': True,
 				}
 			)
 		except Exception:
@@ -1434,6 +1663,17 @@ def live_codex(table):
 			titles = codex_titles()
 		sid = meta.get('id') or (re.search(r'([0-9a-f-]{36})\.jsonl$', rollout) or [None, None])[1]
 		cwd = meta.get('cwd', '') or proc_cwd(pid)
+		waiting = tok.get('waiting')
+		turn = tok.get('turn')
+		state = (
+			'wait'
+			if waiting
+			else 'work'
+			if turn == 'work'
+			else 'idle'
+			if turn == 'idle'
+			else ('work' if time.time() - mt < 10 else 'idle')
+		)
 		out.append(
 			{
 				'pid': pid,
@@ -1444,7 +1684,8 @@ def live_codex(table):
 				'effort': effort,
 				'since': pi['since'],
 				'status': '',
-				'state': 'work' if time.time() - mt < 10 else 'idle',
+				'state': state,
+				'waiting': waiting,
 				'tok': dict(tok, doing=doing),
 				'limits': limits,
 				'mt': mt,
@@ -1452,6 +1693,10 @@ def live_codex(table):
 				'title': titles.get(sid),
 				'session_id': sid,
 				'rollout': rollout,
+				'log': rollout,
+				'changed': tok.get('changed') or mt,
+				'error': bool(tok.get('error')),
+				'turn_end': turn is not None,
 			}
 		)
 	return out
@@ -1560,8 +1805,14 @@ def live_misc(table, known=None):
 
 
 def copilot_usage(sessions, db_path=None):
+	cop_rows = [a for a in sessions if a['letter'] == 'P']
+	if not cop_rows:
+		return
+	base = Path(os.environ.get('COPILOT_HOME') or HOME / '.copilot')
+	session_root = base / 'session-state'
+	con = None
+	cols, scols = set(), set()
 	try:
-		base = Path(os.environ.get('COPILOT_HOME') or HOME / '.copilot')
 		db = db_path or (base / 'session-store.db')
 		con = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=0.1)
 		con.row_factory = sqlite3.Row
@@ -1569,36 +1820,148 @@ def copilot_usage(sessions, db_path=None):
 		scols = {r['name'] for r in con.execute('PRAGMA table_info(sessions)')}
 		if not {'session_id'}.issubset(cols) or not {'id', 'cwd'}.issubset(scols):
 			con.close()
-			return
-		for a in sessions:
-			if a['letter'] != 'P':
+			con = None
+	except Exception:
+		if con is not None:
+			with contextlib.suppress(Exception):
+				con.close()
+		con = None
+	try:
+		for a in cop_rows:
+			locks = list(session_root.glob(f'*/inuse.{a["pid"]}.lock'))
+			sid = locks[0].parent.name if len(locks) == 1 else None
+			row = None
+			if con is not None:
+				row = con.execute('SELECT id FROM sessions WHERE id=?', (sid,)).fetchone() if sid else None
+				if not row and 'updated_at' in scols:
+					row = con.execute(
+						'SELECT id FROM sessions WHERE cwd=? ORDER BY updated_at DESC LIMIT 1',
+						(a.get('cwd') or proc_cwd(a['pid']),),
+					).fetchone()
+				if row:
+					sid = row['id']
+			if not sid:
 				continue
-			row = (
-				con.execute(
-					'SELECT id FROM sessions WHERE cwd=? ORDER BY updated_at DESC LIMIT 1',
-					(a.get('cwd') or proc_cwd(a['pid']),),
-				).fetchone()
-				if 'updated_at' in scols
-				else None
-			)
-			if not row:
-				continue
-			a['session_id'] = row['id']
-			a['session_dir'] = str(base / 'session-state' / str(row['id']))
+			a['session_id'] = sid
+			session_dir = session_root / str(sid)
+			a['session_dir'] = str(session_dir)
 			keys = [k for k in ('input_tokens', 'output_tokens', 'model') if k in cols]
-			if keys:
+			if con is not None and keys and row:
 				ev = con.execute(
 					'SELECT '
 					+ ','.join(keys)
 					+ ' FROM assistant_usage_events WHERE session_id=? ORDER BY rowid DESC LIMIT 1',
-					(row['id'],),
+					(sid,),
 				).fetchone()
 				if ev:
 					a['tok'] = {'in': ev['input_tokens'] or 0, 'out': ev['output_tokens'] or 0}
 					a['model'] = ev['model'] or a['model']
-		con.close()
+			log_path = session_dir / 'events.jsonl'
+			if activity := copilot_tokens(log_path):
+				a['tok'].update(activity)
+				a['has_transcript'] = True
+				a['state'] = activity.get('state', a.get('state', 'idle'))
+				a['waiting'] = activity.get('waiting')
+				a['log'] = str(log_path)
+				a['changed'] = activity.get('changed')
+				a['error'] = bool(activity.get('error'))
+				a['turn_end'] = True
 	except Exception:
 		pass
+	finally:
+		if con is not None:
+			with contextlib.suppress(Exception):
+				con.close()
+
+
+def copilot_tokens(path):
+	"""Incrementally read Copilot tool calls and turn state from its session event log."""
+	key = 'copilot:' + str(path)
+	TOUCHED.add(key)
+	try:
+		st = CACHE.get(key)
+		if not st or os.path.getsize(path) < st['size']:
+			st = {
+				'size': 0,
+				'partial': b'',
+				'active': {},
+				'doing': None,
+				'events': [],
+				'state': 'idle',
+				'waiting': None,
+				'error': False,
+				'changed': None,
+			}
+		with open(path, 'rb') as f:
+			f.seek(st['size'])
+			chunk = f.read()
+		lines = (st['partial'] + chunk).split(b'\n')
+		st = dict(st, size=st['size'] + len(chunk), partial=lines.pop())
+		active = dict(st['active'])
+		events = list(st['events'])
+		for raw in lines:
+			try:
+				d = json.loads(raw)
+				if not isinstance(d, dict):
+					continue
+				data = d.get('data')
+				data = data if isinstance(data, dict) else {}
+				kind = d.get('type')
+				ts = iso_epoch(d.get('timestamp'))
+				if kind == 'assistant.turn_start':
+					st['state'], st['waiting'], st['error'] = 'work', None, False
+					if ts:
+						st['changed'] = ts
+				elif kind == 'assistant.turn_end':
+					st['state'], st['waiting'], st['doing'] = 'idle', None, None
+					active.clear()
+					if ts:
+						st['changed'] = ts
+				elif kind == 'session.error':
+					st['error'] = True
+					if ts:
+						st['changed'] = ts
+				elif kind == 'permission.requested':
+					st['state'] = 'wait'
+					st['waiting'] = data.get('toolTitle') or data.get('toolName') or 'approval'
+					if ts:
+						st['changed'] = ts
+				elif kind == 'permission.completed':
+					st['state'], st['waiting'] = 'work', None
+					if ts:
+						st['changed'] = ts
+				elif kind == 'tool.execution_start':
+					name = data.get('toolName') or 'tool'
+					ev = classify_tool_event(name, data.get('arguments'), ts)
+					push_event(events, ev)
+					call_id = str(data.get('toolCallId') or len(events))
+					if name in ('ask_user', 'ask_user_question', 'ask_question'):
+						st['state'] = 'wait'
+						st['waiting'] = ask_summary(data.get('arguments'))
+						st['doing'] = None
+					else:
+						active[call_id] = ev.get('text') or name
+						st['doing'], st['state'], st['waiting'] = active[call_id], 'work', None
+					if ts:
+						st['changed'] = ts
+				elif kind == 'tool.execution_complete':
+					call_id = data.get('toolCallId')
+					if call_id is None:
+						active.clear()
+					else:
+						active.pop(str(call_id), None)
+					st['doing'] = next(reversed(active.values()), None) if active else None
+					if st['state'] == 'wait':
+						st['state'], st['waiting'] = 'work', None
+					if ts:
+						st['changed'] = ts
+			except (TypeError, ValueError):
+				continue
+		st['active'], st['events'] = active, events
+		CACHE[key] = st
+		return {k: st[k] for k in ('doing', 'events', 'state', 'waiting', 'error', 'changed')}
+	except OSError:
+		return {}
 
 
 def extract_flag_arg(args, *flags):
@@ -1654,12 +2017,21 @@ def _apply_agy_match(a, root, cid, log, tok):
 		a['session_id'] = cid
 		a['brain_dir'] = str(root)
 		a['has_transcript'] = True
-		if tok.get('in') or tok.get('out') or tok.get('prompt') or tok.get('doing'):
+		a['log'] = str(log)
+		a['changed'] = tok.get('changed') or mt
+		a['error'] = bool(tok.get('error'))
+		a['turn_end'] = True
+		if any(tok.get(k) for k in ('in', 'out', 'prompt', 'doing', 'events', 'waiting', 'error')):
 			a['tok'] = tok
 		if tok.get('model'):
 			a['model'] = tok['model']
-		# Authoritative transcript busy state: avoids false CPU-blip flickers when idle and drops idle immediately on DONE.
-		a['state'] = 'work' if tok.get('busy') and time.time() - mt < 120 else 'idle'
+		# Authoritative transcript busy/wait state: avoids false CPU-blip flickers and drops idle immediately on DONE.
+		if tok.get('waiting') and time.time() - mt < 3600:
+			a['state'] = 'wait'
+			a['waiting'] = tok['waiting']
+		else:
+			a['state'] = 'work' if tok.get('busy') and time.time() - mt < 120 else 'idle'
+			a['waiting'] = None
 	except Exception:
 		pass
 
@@ -1694,10 +2066,22 @@ def vibe_journal_events(sid, base):
 	try:
 		st = CACHE.get(key)
 		if not st:
-			st = {'files': {}, 'partial': {}, 'events': [], 'prompt': None, 'doing': None, 'ts': 0.0, 'turn': None}
+			st = {
+				'files': {},
+				'partial': {},
+				'events': [],
+				'prompt': None,
+				'doing': None,
+				'ts': 0.0,
+				'turn': None,
+				'callbacks': {},
+				'error': False,
+				'changed': None,
+			}
 		events = list(st['events'])
 		files = dict(st['files'])
 		partial = dict(st['partial'])
+		callbacks = dict(st['callbacks'])
 		ts = st['ts']
 		mtime = 0.0
 		for jf in sorted(jdir.glob('*.jsonl')):
@@ -1732,13 +2116,33 @@ def vibe_journal_events(sid, base):
 					continue
 				rtype = d.get('type')
 				if rtype == 'command_reserved' and str(p.get('method') or '').startswith('turn/'):
+					st['turn'] = 'in_progress'
+					st['error'] = False
+					st['doing'] = None
+					st['changed'] = ts or mtime
 					for ent in (p.get('params') or {}).get('entries') or ():
 						for c in (ent or {}).get('content') or ():
 							if isinstance(c, dict) and c.get('type') == 'text':
 								txt = str(c.get('text') or '').strip()
 								if txt:
 									st['prompt'] = st['prompt'] or oneline(txt, 200)
-									st['doing'] = None
+				elif rtype == 'callback_registered':
+					cid = str(p.get('callback_id') or '')
+					det = ((p.get('routing') or {}).get('detail') or {}) if isinstance(p.get('routing'), dict) else {}
+					eff = (det.get('effect') or {}) if isinstance(det, dict) else {}
+					disp = (eff.get('display') or {}) if isinstance(eff, dict) else {}
+					label = (
+						(disp.get('message') if isinstance(disp, dict) else None)
+						or (det.get('question') if isinstance(det, dict) else None)
+						or p.get('kind')
+						or 'approval'
+					)
+					if cid:
+						callbacks[cid] = oneline(label, 60)
+						st['changed'] = ts or mtime
+				elif rtype == 'callback_resolved':
+					callbacks.pop(str(p.get('callback_id') or ''), None)
+					st['changed'] = ts or mtime
 				elif rtype == 'action_intent':
 					req = p.get('request')
 					if isinstance(req, dict) and req.get('type') in ('runtime_builtin_tool_call', 'tool'):
@@ -1757,32 +2161,60 @@ def vibe_journal_events(sid, base):
 								)
 								or st['doing']
 							)
+							st['changed'] = ts or mtime
+					elif isinstance(req, dict) and req.get('type') == 'llm_call':
+						st['doing'] = None
+						st['changed'] = ts or mtime
 				elif rtype == 'projection_delta':
 					for delta in p.get('delta') or ():
 						if isinstance(delta, dict) and delta.get('op') == 'set_envelope':
-							lt = (delta.get('state') or {}).get('latestTurn') or {}
+							env_st = delta.get('state') or {}
+							if (
+								isinstance(env_st, dict)
+								and 'activeCallbacks' in env_st
+								and not env_st['activeCallbacks']
+							):
+								callbacks.clear()
+							lt = (env_st.get('latestTurn') or {}) if isinstance(env_st, dict) else {}
 							if lt.get('status'):
 								st['turn'] = str(lt['status'])
-		st.update(files=files, partial=partial, events=events, ts=ts)
+								if st['turn'] in ('completed', 'interrupted', 'cancelled', 'canceled'):
+									st['doing'] = None
+									callbacks.clear()
+									st['error'] = False
+								elif st['turn'] in ('failed', 'error'):
+									st['doing'] = None
+									callbacks.clear()
+									st['error'] = True
+								elif st['turn'] == 'in_progress':
+									st['error'] = False
+								st['changed'] = ts or mtime
+		st.update(files=files, partial=partial, events=events, callbacks=callbacks, ts=ts)
 		CACHE[key] = st
 		return {
 			'events': list(events),
 			'prompt': st['prompt'],
 			'doing': st['doing'],
 			'turn': st['turn'],
+			'waiting': next(reversed(callbacks.values()), None),
+			'error': st['error'],
+			'changed': st['changed'] or ts or mtime,
 			'mtime': mtime,
+			'log': str(jdir),
 		}
 	except (OSError, ValueError):
 		return {}
 
 
-def vibe_state(info, turn, mtime, now, alive=False):
+def vibe_state(info, turn, mtime, now, alive=False, waiting=None):
 	"""Busy comes from the journal's turn status: an in_progress turn stays busy while the session's lockfile
 	process is alive, even when the journal is quiet during a long generation. The session index goes stale,
 	so a stale 'running' index entry is only believed when no journal turn state exists."""
+	if waiting:
+		return 'wait'
 	if turn == 'in_progress':
 		return 'work' if alive or now - mtime < 120 else 'idle'
-	if turn == 'completed':
+	if turn in ('completed', 'failed', 'error', 'interrupted', 'cancelled', 'canceled'):
 		return 'idle'
 	st = (info or {}).get('state') or 'idle'
 	if st == 'work' and not alive and info and now - (info.get('updated') or 0) > 120:
@@ -1889,7 +2321,13 @@ def vibe_usage(sessions, table=None, vibe_dir=None):
 		}
 		info['turn'] = jv.get('turn')
 		info['mtime'] = jv.get('mtime') or 0
-		info['state'] = vibe_state(info, info['turn'], info['mtime'], now, alive=sid in alive_sids)
+		info['waiting'] = jv.get('waiting')
+		info['error'] = bool(jv.get('error'))
+		info['changed'] = jv.get('changed') or upd_s
+		info['log'] = jv.get('log') or str(base / 'unified' / str(sid) / 'journal')
+		info['state'] = vibe_state(
+			info, info['turn'], info['mtime'], now, alive=sid in alive_sids, waiting=info['waiting']
+		)
 		by_sid[sid] = info
 		if info['parent'] and (info['state'] != 'idle' or (upd_s and now - upd_s < 90)):
 			sub_index.setdefault(str(info['parent']), []).append(
@@ -1916,15 +2354,30 @@ def vibe_usage(sessions, table=None, vibe_dir=None):
 			if info['effort']:
 				a['effort'] = info['effort']
 			a['state'] = info['state']
+			a['waiting'] = info['waiting']
+			a['error'] = info['error']
+			a['changed'] = info['changed']
+			a['log'] = info['log']
+			a['turn_end'] = bool(info['turn'])
 		elif sid:
 			# live process whose session is not in the index (yet): its journal still logs
 			jv = vibe_journal_events(sid, base)
-			if jv.get('events') or jv.get('turn'):
+			if jv.get('events') or jv.get('turn') or jv.get('waiting'):
 				a['has_transcript'] = True
 				a['tok'] = {'events': jv['events'], 'doing': jv.get('doing'), 'prompt': jv.get('prompt')}
 				a['state'] = vibe_state(
-					None, jv.get('turn'), jv.get('mtime') or 0, time.time(), alive=sid in alive_sids
+					None,
+					jv.get('turn'),
+					jv.get('mtime') or 0,
+					time.time(),
+					alive=sid in alive_sids,
+					waiting=jv.get('waiting'),
 				)
+				a['waiting'] = jv.get('waiting')
+				a['error'] = bool(jv.get('error'))
+				a['changed'] = jv.get('changed')
+				a['log'] = jv.get('log') or str(base / 'unified' / str(sid) / 'journal')
+				a['turn_end'] = bool(jv.get('turn'))
 	return sub_index
 
 
@@ -1951,11 +2404,22 @@ def cursor_usage(sessions, projects_dir=None):
 			a['session_id'] = sdir.name
 			a['session_dir'] = str(sdir)
 			a['has_transcript'] = True
+			a['log'] = str(logs[0])
 			tok = cursor_tokens(logs[0])
-			if tok.get('prompt') or tok.get('doing'):
+			if tok:
 				a['tok'] = tok
-			if time.time() - mt < 10:
+			a['changed'] = tok.get('changed') or mt
+			a['error'] = bool(tok.get('error'))
+			a['turn_end'] = bool(tok.get('turn_ended') or tok.get('busy'))
+			if tok.get('waiting'):
+				a['state'] = 'wait'
+				a['waiting'] = tok['waiting']
+			elif tok.get('turn_ended'):
+				a['state'] = 'idle'
+				a['waiting'] = None
+			elif (tok.get('busy') and time.time() - mt < 120) or time.time() - mt < 10:
 				a['state'] = 'work'
+				a['waiting'] = None
 		except Exception:
 			pass
 
@@ -2376,6 +2840,10 @@ def scan(sync=False):
 			'api': a.get('api'),
 			'tok_ctx': t.get('ctx'),
 			'tok_win': t.get('window'),
+			'changed': a.get('changed'),
+			'error': bool(a.get('error')),
+			'turn_end': bool(a.get('turn_end')),
+			'log': a.get('log') or '',
 			'events': ev_list,
 			'children': kids,
 		}
@@ -4149,9 +4617,28 @@ def selftest():
 			True,
 		)
 		with agy_f.open('a') as f:
+			f.write(
+				J(
+					{
+						'type': 'PLANNER_RESPONSE',
+						'created_at': '2026-11-27T22:00:05Z',
+						'tool_calls': [{'name': 'ask_question', 'args': {'questions': [{'question': 'Deploy now?'}]}}],
+					}
+				)
+			)
+		at_wait = agy_tokens(agy_f)
+		assert at_wait['waiting'] == 'Deploy now?' and at_wait['busy'] is True
+		with agy_f.open('a') as f:
+			f.write(J({'type': 'GENERIC', 'created_at': '2026-11-27T22:00:08Z', 'content': 'Yes'}))
+		at_gen = agy_tokens(agy_f)
+		assert at_gen['waiting'] is None and at_gen['doing'] is None and at_gen['busy'] is True
+		with agy_f.open('a') as f:
 			f.write(J({'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'model': 'gemini-4', 'content': 'All fixed.'}))
 		at2 = agy_tokens(agy_f)
-		assert at2['busy'] is False and at2['doing'] is None
+		assert at2['busy'] is False and at2['doing'] is None and at2['error'] is False
+		with agy_f.open('a') as f:
+			f.write(J({'type': 'PLANNER_RESPONSE', 'status': 'ERROR', 'error': 'rate limit'}))
+		assert agy_tokens(agy_f)['error'] is True
 		# Mistral Vibe lock + unified session index + nested subagent
 		vdir = Path(td) / 'vibe_sess'
 		(vdir / 'active').mkdir(parents=True)
@@ -4267,6 +4754,8 @@ def selftest():
 		assert classify_tool_event('agents.interrupt', {'id': 'a1'}, 15)['kind'] == 'wait'
 		ms = classify_tool_event('mcp_shared_compute.send', {'target': 'vibe@pc', 'text': 'hi'}, 16)
 		assert ms['kind'] == 'msg' and ms.get('mesh') and ms['dst'] == 'vibe@pc' and ms['text'] == 'hi', ms
+		ms = classify_tool_event('shared-compute-send_message', {'to': 'codex@pc', 'message': 'hi'}, 17)
+		assert ms['kind'] == 'msg' and ms.get('mesh') and ms['dst'] == 'codex@pc' and ms['text'] == 'hi', ms
 		assert classify_tool_event('mcp_shared_compute.read_inbox', {}, 17)['kind'] == 'tool'
 		assert classify_tool_event('shared_compute_helper.message', {'to': 'x'})['kind'] == 'tool'
 		cur_f = Path(td) / 'cur.jsonl'
@@ -4281,6 +4770,39 @@ def selftest():
 		)
 		ct = cursor_tokens(cur_f)
 		assert ct['prompt'] == 'add mode' and ct['doing'] == 'Shell: ls' and len(ct['events']) == 1
+		assert ct['events'][0]['ts'] > 0 and ct['busy'] is True and ct['turn_ended'] is False
+		with cur_f.open('a') as f:
+			f.write(
+				J(
+					{
+						'role': 'assistant',
+						'message': {
+							'content': [
+								{
+									'type': 'tool_use',
+									'name': 'CallDynamicTool',
+									'input': {'toolName': 'StrReplace', 'arguments': {'path': '/a/b.py'}},
+								}
+							]
+						},
+					}
+				)
+			)
+		ct2 = cursor_tokens(cur_f)
+		assert ct2['doing'] == 'StrReplace: b.py' and event_mark(ct2['events'][-1]) == '±'
+		with cur_f.open('a') as f:
+			f.write(J({'type': 'turn_ended', 'status': 'error', 'error': 'quota'}))
+		ct3 = cursor_tokens(cur_f)
+		assert ct3['turn_ended'] is True and ct3['busy'] is False and ct3['error'] is True
+		# Antigravity call_mcp_tool unwraps server + tool for mesh and marks
+		am = classify_tool_event(
+			'call_mcp_tool',
+			{'ServerName': 'shared-compute', 'ToolName': 'send_message', 'Arguments': {'to': 'pc', 'message': 'yo'}},
+			18,
+		)
+		assert am['kind'] == 'msg' and am.get('mesh') and am['dst'] == 'pc'
+		assert event_mark({'kind': 'tool', 'text': 'github-mcp-server-search_code: x'}) == '¶'
+		assert event_mark({'kind': 'tool', 'text': 'exec: ls'}) == '$'
 		cdb = Path(td) / 'copilot.db'
 		con = sqlite3.connect(cdb)
 		con.execute('CREATE TABLE sessions (id TEXT, cwd TEXT, updated_at TEXT)')
@@ -4288,12 +4810,45 @@ def selftest():
 			'CREATE TABLE assistant_usage_events (session_id TEXT, input_tokens INT, output_tokens INT, model TEXT)'
 		)
 		con.execute("INSERT INTO sessions VALUES ('s1', '/tmp/proj', '2026-11-01')")
+		con.execute("INSERT INTO sessions VALUES ('s2', '/tmp/proj', '2026-11-02')")
 		con.execute("INSERT INTO assistant_usage_events VALUES ('s1', 42, 7, 'gpt-5')")
+		con.execute("INSERT INTO assistant_usage_events VALUES ('s2', 99, 99, 'newer')")
 		con.commit()
 		con.close()
+		sdir = Path(td) / 'session-state' / 's1'
+		sdir.mkdir(parents=True)
+		(sdir / 'inuse.1.lock').write_text('1')
+		copilot_log = sdir / 'events.jsonl'
+		copilot_log.write_text(
+			J(
+				{
+					'type': 'tool.execution_start',
+					'timestamp': '2026-01-01T00:00:00Z',
+					'data': {
+						'toolCallId': 'c1',
+						'toolName': 'shared-compute-send_message',
+						'arguments': {'to': 'codex@pc', 'message': 'ping'},
+					},
+				}
+			)
+		)
 		csess = [{'pid': 1, 'letter': 'P', 'cwd': '/tmp/proj', 'tok': {}, 'model': 'copilot'}]
-		copilot_usage(csess, cdb)
-		assert csess[0]['tok'] == {'in': 42, 'out': 7} and csess[0]['model'] == 'gpt-5'
+		old_copilot_home = os.environ.get('COPILOT_HOME')
+		try:
+			os.environ['COPILOT_HOME'] = td
+			copilot_usage(csess, cdb)
+		finally:
+			if old_copilot_home is None:
+				os.environ.pop('COPILOT_HOME', None)
+			else:
+				os.environ['COPILOT_HOME'] = old_copilot_home
+		assert csess[0]['session_id'] == 's1' and csess[0]['tok']['in'] == 42 and csess[0]['model'] == 'gpt-5'
+		assert csess[0]['state'] == 'work' and activity(csess[0]) == 'ping'
+		assert csess[0]['tok']['events'][0]['kind'] == 'msg' and csess[0]['tok']['events'][0]['mesh']
+		with copilot_log.open('a') as f:
+			f.write(J({'type': 'assistant.turn_end'}) + J({'type': 'session.error', 'data': {'errorType': 'quota'}}))
+		cop_end = copilot_tokens(copilot_log)
+		assert cop_end['state'] == 'idle' and cop_end['error'] is True
 		q = Path(td) / 'rollout.jsonl'
 		q.write_text(
 			json.dumps(
@@ -4356,10 +4911,69 @@ def selftest():
 					}
 				)
 			)
-		assert rollout_tokens(q2)[3] == 'low' and rollout_tokens(q2)[5] == 'exec: ls -la'
+		_, tool_tok, _, _, _, doing = rollout_tokens(q2)
+		assert tool_tok['events'][-1]['text'] == 'exec: ls -la' and doing == 'exec: ls -la'
 		with q2.open('a') as f:
 			f.write(J({'type': 'response_item', 'payload': {'type': 'custom_tool_call_output'}}))
 		assert rollout_tokens(q2)[5] is None
+		with q2.open('a') as f:
+			f.write(
+				J({'type': 'event_msg', 'timestamp': '2026-12-07T10:00:00Z', 'payload': {'type': 'task_started'}})
+				+ J(
+					{
+						'type': 'response_item',
+						'timestamp': '2026-12-07T10:00:02Z',
+						'payload': {
+							'type': 'function_call',
+							'name': 'request_user_input_async',
+							'call_id': 'c_ask',
+							'arguments': json.dumps({'questions': [{'title': 'Run sync?'}]}),
+						},
+					}
+				)
+			)
+		_, cx_w, *_ = rollout_tokens(q2)
+		assert cx_w['turn'] == 'work' and cx_w['waiting'] == 'Run sync?'
+		with q2.open('a') as f:
+			f.write(
+				J({'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': 'c_ask'}})
+				+ J({'type': 'event_msg', 'timestamp': '2026-12-07T10:00:05Z', 'payload': {'type': 'task_complete'}})
+			)
+		_, cx_d, *_ = rollout_tokens(q2)
+		assert cx_d['turn'] == 'idle' and cx_d['waiting'] is None and cx_d['error'] is False
+		with q2.open('a') as f:
+			f.write(J({'type': 'event_msg', 'payload': {'type': 'turn_aborted', 'reason': 'api_error'}}))
+		assert rollout_tokens(q2)[1]['error'] is True
+		# Vibe approval callback wait and turn completion
+		with (vj / '0000000000000001.jsonl').open('a') as f:
+			f.write(
+				J(
+					{
+						'type': 'callback_registered',
+						'payload': {
+							'callback_id': 'cb1',
+							'kind': 'approval',
+							'routing': {'detail': {'effect': {'display': {'message': 'file_system.bash'}}}},
+						},
+					}
+				)
+			)
+		jv_w = vibe_journal_events('v-root', vdir)
+		assert jv_w['waiting'] == 'file_system.bash'
+		assert vibe_state(None, jv_w['turn'], jv_w['mtime'], time.time(), alive=True, waiting=jv_w['waiting']) == 'wait'
+		with (vj / '0000000000000001.jsonl').open('a') as f:
+			f.write(
+				J({'type': 'callback_resolved', 'payload': {'callback_id': 'cb1', 'state': 'resolved'}})
+				+ J(
+					{
+						'type': 'projection_delta',
+						'payload': {'delta': [{'op': 'set_envelope', 'state': {'latestTurn': {'status': 'failed'}}}]},
+					}
+				)
+			)
+		jv_f = vibe_journal_events('v-root', vdir)
+		assert jv_f['waiting'] is None and jv_f['error'] is True
+		assert vibe_state(None, jv_f['turn'], jv_f['mtime'], time.time(), alive=True, waiting=jv_f['waiting']) == 'idle'
 		assert codex_limits(rl) == ([('30d', 1.0, 2000000000)], ['credits 0'])
 		assert codex_limits(
 			{

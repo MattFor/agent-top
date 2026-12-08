@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.5.0] - 21:56 CET 08-12-2026
+
+### Added
+
+- Copilot sessions show live tool calls, permission waits, turn completion and errors from their session event logs.
+- Codex, Cursor, Antigravity and Mistral Vibe sessions track waiting prompts, turn completion and errors alongside Claude Code.
+- `--json` snapshots include `changed`, `error`, `turn_end` and `log` fields for all six supported agents so downstream tools can follow state changes directly.
+- Cursor `CallDynamicTool` and Antigravity `call_mcp_tool` calls unwrap to their underlying tool names in activity lines and the graph's flow.
+
+### Fixed
+
+- Codex tool activity lines read the call input when present instead of showing only `exec`.
+- Antigravity sessions stay busy for up to 10 minutes during long generations instead of dropping to idle after 2 minutes. A quiet timeout no longer reports a turn end.
+- Parallel Antigravity tool calls keep showing the active tool until the batch finishes, skipping `update_steps` when another tool runs alongside it.
+- Antigravity JSON-quoted tool arguments decode cleanly in tool labels, `call_mcp_tool` unwrapping and question prompts.
+- Multiple Antigravity sessions without `--conversation` pair stably to their processes by start time instead of swapping session IDs as transcripts update.
+
 ## [0.4.3] - 00:06 CET 06-12-2026
 
 ### Fixed
@@ -124,6 +141,7 @@
 
 - Cursor sessions started as `agent` (not `cursor-agent`) are listed.
 
+[0.5.0]: https://github.com/MattFor/agent-top/releases/tag/v0.5.0
 [0.4.3]: https://github.com/MattFor/agent-top/releases/tag/v0.4.3
 [0.4.2]: https://github.com/MattFor/agent-top/releases/tag/v0.4.2
 [0.4.1]: https://github.com/MattFor/agent-top/releases/tag/v0.4.1

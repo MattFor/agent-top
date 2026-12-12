@@ -6,6 +6,8 @@
 
 A lightweight terminal TUI and Super+Z popup listing live coding agent and local model sessions across one or more machines.
 
+![The Super+Z popup with sample sessions: two Claude Code sessions, one running two subagents and one waiting for approval, and a Codex session](docs/images/popup.png)
+
 ## Features
 
 - **Deeply nested agent trees** — shows arbitrary nesting depth with `├─`/`└─`/`│ ` connectors across subagents, workflows, and child agent processes across providers (directory subagent trees, thread/conversation subagent graphs, and process trees); collapse/expand subtrees with `x` or `Space`.

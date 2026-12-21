@@ -9,6 +9,9 @@ title='Agent Top'
 export PATH="$HOME/.local/bin:$PATH"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/agent-top"
 mkdir -p "$state"
+# a second press while the window opens must not start another one
+exec 9>"${XDG_RUNTIME_DIR:-$state}/agent-top-toggle.lock"
+flock -n 9 || exit 0
 find_window() {
     wmctrl -l | awk -v t="$title" '{ id=$1; $1=$2=$3=""; sub(/^ +/, ""); if ($0==t) { print id; exit } }'
 }
@@ -53,7 +56,7 @@ read -r fw fh cl ct 2>/dev/null <"$size_file" && geometry+="+$((mx + mw - fw - 1
 # The graph starts maximised; un-maximising later returns it to the corner geometry.
 max=()
 [ "$want" = graph ] && max=(--maximize)
-setsid -f xfce4-terminal --disable-server --title="$title" --hide-menubar --hide-toolbar --hide-scrollbar --geometry="$geometry" "${max[@]}" -x "$HOME/.local/bin/agent-top" --fit
+setsid -f xfce4-terminal --disable-server --title="$title" --hide-menubar --hide-toolbar --hide-scrollbar --geometry="$geometry" "${max[@]}" -x "$HOME/.local/bin/agent-top" --fit 9>&-
 for _ in $(seq 40); do
     id=$(find_window)
     [ -n "$id" ] && break

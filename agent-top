@@ -3041,14 +3041,22 @@ def mesh_loop():
 		time.sleep(3)
 
 
+def remote_gap(name):
+	"""Seconds between two polls of a host: each one is an ssh login and a cold start there, so an idle host gets few."""
+	seen = REMOTE_DATA.get(name) or {}
+	data = seen.get('data') or {}
+	return 3 if seen.get('status') == 'ok' and (data.get('work') or data.get('wait')) else 15
+
+
 def remote_loop():
+	polled = {}
 	while True:
 		SHOW_SPLIT.wait()
 		VISIBLE.wait()
-		if not REMOTES:
-			time.sleep(1)
-			continue
-		threads = [threading.Thread(target=poll_remote, args=(rm,), daemon=True) for rm in REMOTES]
+		now = time.monotonic()
+		due = [rm for rm in REMOTES if now - polled.get(rm['name'], -60) >= remote_gap(rm['name'])]
+		polled.update((rm['name'], now) for rm in due)
+		threads = [threading.Thread(target=poll_remote, args=(rm,), daemon=True) for rm in due]
 		for t in threads:
 			t.start()
 		for t in threads:
@@ -5454,7 +5462,13 @@ def selftest():
 	assert shown({2: (10, 10, 50, 50, up), 1: (0, 0, 90, 60, up)}), 'a window below covers nothing'
 	assert shown({}), 'no xwininfo'
 	poll_remote({'name': 'phone', 'cmd': ['echo', '{"host": "localhost"}']})
+	assert remote_gap('phone') == remote_gap('never seen') == 15, 'an idle host is asked less often'
 	assert REMOTE_DATA.pop('phone')['data']['host'] == 'phone'
+	poll_remote({'name': 'busy', 'cmd': ['echo', '{"work": 1}']})
+	assert remote_gap('busy') == 3
+	poll_remote({'name': 'busy', 'cmd': ['false']})
+	assert remote_gap('busy') == 15, 'offline, with old data'
+	del REMOTE_DATA['busy']
 	# Fullscreen graph & comms TUI view
 	gdata = {
 		**data,

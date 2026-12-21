@@ -4,6 +4,7 @@
 
 ### Changed
 
+- A remote host where no session works or waits is polled every 15 seconds, a busy one every 3 seconds as before.
 - The popup stops all scans and remote polls while it is minimised or fully behind another window. This needs `xwininfo`; without it the popup works as before.
 
 ### Fixed

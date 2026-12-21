@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- A `shared-compute` call that takes too long no longer leaves a stopped process behind on Android.
+
 ## [0.5.0] - 21:56 CET 08-12-2026
 
 ### Added

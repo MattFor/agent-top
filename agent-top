@@ -60,6 +60,8 @@ LIMITS = {}
 LIVE = set()
 SHOW_LIMITS = threading.Event()
 SHOW_SPLIT = threading.Event()
+VISIBLE = threading.Event()  # cleared while the popup is minimised or fully covered
+VISIBLE.set()
 REMOTES = []
 REMOTE_DATA = {}
 REMOTE_LOCK = threading.Lock()
@@ -1327,6 +1329,7 @@ def limits_loop():
 	# no network while the limits are hidden
 	while True:
 		SHOW_LIMITS.wait()
+		VISIBLE.wait()
 		fetch_limits(LIVE, due)
 		time.sleep(1)
 
@@ -3032,6 +3035,7 @@ def mesh_poll(sessions=True):
 
 def mesh_loop():
 	while True:
+		VISIBLE.wait()
 		if VIEW['mode'] == 'graph':
 			mesh_poll()
 		time.sleep(3)
@@ -3040,6 +3044,7 @@ def mesh_loop():
 def remote_loop():
 	while True:
 		SHOW_SPLIT.wait()
+		VISIBLE.wait()
 		if not REMOTES:
 			time.sleep(1)
 			continue
@@ -5430,6 +5435,24 @@ def selftest():
 		data, empty, 120, 20, False
 	)
 	VIEW.update(saved)
+
+	# a popup nobody can see polls nothing: minimised, or behind one window; unknown counts as seen
+	def shown(boxes, wid='2'):
+		keys = ('Absolute upper-left X', 'Absolute upper-left Y', 'Width', 'Height', 'Map State')
+
+		def info(w):
+			box = boxes.get(int(w, 0), ())
+			return ''.join(f'  {k}: {v}\n' for k, v in zip(keys, box, strict=False))
+
+		return window_seen(wid, info, ['0x1', '0x2', '0x3'])
+
+	up, hid = 'IsViewable', 'IsUnMapped'
+	assert shown({2: (10, 10, 50, 50, up)}) and not shown({2: (10, 10, 50, 50, hid)}), 'minimised popup'
+	assert not shown({2: (10, 10, 50, 50, up), 3: (0, 0, 90, 60, up)}), 'covered popup'
+	assert shown({2: (10, 10, 50, 50, up), 3: (0, 0, 90, 59, up)}), 'one row of the popup shows'
+	assert shown({2: (10, 10, 50, 50, up), 3: (0, 0, 90, 60, hid)}), 'a minimised window covers nothing'
+	assert shown({2: (10, 10, 50, 50, up), 1: (0, 0, 90, 60, up)}), 'a window below covers nothing'
+	assert shown({}), 'no xwininfo'
 	poll_remote({'name': 'phone', 'cmd': ['echo', '{"host": "localhost"}']})
 	assert REMOTE_DATA.pop('phone')['data']['host'] == 'phone'
 	# Fullscreen graph & comms TUI view
@@ -6112,6 +6135,36 @@ def selftest():
 		SPAWNS.clear()
 
 
+def window_box(info):
+	"""(left, top, right, bottom) from xwininfo output; None for a window that is not on screen."""
+	n = [int(v) for v in re.findall(r'(?:Absolute upper-left [XY]|Width|Height):\s+(-?\d+)', info)]
+	return (n[0], n[1], n[0] + n[2], n[1] + n[3]) if 'IsViewable' in info and len(n) >= 4 else None
+
+
+def window_seen(wid, info=lambda w: run('xwininfo', '-id', w), stack=None):
+	"""False while the window is minimised or one window above it covers it; True when X does not say."""
+	mine = info(wid)
+	if 'Map State' not in mine:
+		return True
+	if not (me := window_box(mine)):
+		return False
+	if stack is None:
+		stack = re.findall(r'0x[0-9a-f]+', run('xprop', '-root', '_NET_CLIENT_LIST_STACKING'))
+	ids = [int(w, 16) for w in stack]
+	above = stack[ids.index(int(wid)) + 1 :] if int(wid) in ids else []
+	# X's own visibility events never call a window with an alpha channel covered, so compare the boxes
+	return not any(
+		b and b[0] <= me[0] and b[1] <= me[1] and b[2] >= me[2] and b[3] >= me[3]
+		for b in (window_box(info(w)) for w in reversed(above))
+	)
+
+
+def watch_visible(wid):
+	while True:
+		(VISIBLE.set if window_seen(wid) else VISIBLE.clear)()
+		time.sleep(1)
+
+
 def set_maximized(on):
 	wid = os.environ.get('WINDOWID')
 	if not wid:
@@ -6283,7 +6336,11 @@ def main():
 			os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state'), 'agent-top', 'mode'
 		)
 		mode_seen = None
+		if fitting:
+			threading.Thread(target=watch_visible, args=(os.environ['WINDOWID'],), daemon=True).start()
 		while running:
+			if data and not VISIBLE.wait(1):
+				continue  # nobody can see it: no scans, no frames
 			if time.monotonic() >= scan_at:
 				data = scan()
 				scan_at = time.monotonic() + 2

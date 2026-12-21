@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The popup stops all scans and remote polls while it is minimised or fully behind another window. This needs `xwininfo`; without it the popup works as before.
+
 ### Fixed
 
+- Two quick presses of Super+Z open one window, not two.
 - A `shared-compute` call that takes too long no longer leaves a stopped process behind on Android.
 
 ## [0.5.0] - 21:56 CET 08-12-2026

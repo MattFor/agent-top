@@ -21,7 +21,7 @@ A lightweight terminal TUI and Super+Z popup listing live coding agent and local
 
 ## Requirements
 
-Python 3.11+ (stdlib only). Optional desktop popup helpers: XFCE with `xfce4-terminal`, `wmctrl`, `xdotool`, `xprop`, `xrandr`.
+Python 3.11+ (stdlib only). Optional desktop popup helpers: XFCE with `xfce4-terminal`, `wmctrl`, `xdotool`, `xprop`, `xwininfo`, `xrandr`.
 
 ## Install
 
